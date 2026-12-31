@@ -2736,7 +2736,6 @@ pub fn verify_desktop_profile_binding(
 
   #[cfg(windows)]
   {
-    let _ = expected_uuid;
     let expected_owned = expected_dir.to_path_buf();
     let (tx, rx) = tokio::sync::oneshot::channel();
     let res = webview
@@ -2767,29 +2766,20 @@ pub fn verify_desktop_profile_binding(
           env7
             .UserDataFolder(&mut raw_folder)
             .map_err(|e| format!("读取 WebView2 UserDataFolder 失败: {e}"))?;
-          let actual_str = raw_folder
-            .to_string()
-            .map_err(|e| format!("解析 UserDataFolder 失败: {e}"))?;
+          if raw_folder.is_null() { return Err("WebView2 未返回资料目录".to_string()); }
+          let actual = raw_folder.to_string();
           windows::Win32::System::Com::CoTaskMemFree(Some(raw_folder.0 as *const _));
-
-          let actual_norm = normalize_win_path(Path::new(&actual_str));
-          let expected_norm = normalize_win_path(&expected_owned);
-          if actual_norm == expected_norm {
-            configure_tracking(&core, expected_uuid)
-          } else {
-            Err(format!(
-              "Windows WebView2 实际数据目录被系统配置覆盖（实际: {actual_str}），已阻止打开以防串号"
-            ))
-          }
+          let actual = actual.map_err(|e| format!("解析 UserDataFolder 失败: {e}"))?;
+          verify_windows_profile_folder(expected_uuid, &expected_owned, Path::new(&actual))?;
+          configure_tracking(&core, expected_uuid)
         })();
         let _ = tx.send(check);
       });
 
     async move {
-      res.map_err(|e| format!("访问 Windows WebView2 失败: {e}"))?;
-      rx
-        .await
-        .map_err(|_| "核对 Windows WebView2 数据目录中断".to_string())?
+      res.map_err(|_| "无法核对网页资料，请重新打开该账号".to_string())?;
+      rx.await.map_err(|_| "资料核对已中断，请重新打开该账号".to_string())?
+        .map_err(|e| format!("{e}。已阻止加载，请重新打开该账号"))
     }
   }
 
@@ -2858,6 +2848,22 @@ pub async fn configure_windows_timezone(
     Ok(Err(_)) => Err("Windows WebView2 时区设置回调中断".to_string()),
     Err(_) => Err("Windows WebView2 时区设置超时".to_string()),
   }
+}
+
+#[cfg(windows)]
+fn verify_windows_profile_folder(expected: Uuid, directory: &Path, actual: &Path) -> Result<(), String> {
+  // Verify the account identity separately from the configured path. In
+  // particular a junction to a different account must not collapse to equality.
+  let normalized = normalize_win_path(directory);
+  let expected_id = expected.hyphenated().to_string();
+  let belongs = |p: &Path| p.file_name().and_then(|s| s.to_str())
+    .is_some_and(|s| s.eq_ignore_ascii_case(&expected_id));
+  if !directory.is_absolute() || !actual.is_absolute() || !belongs(directory)
+    || !belongs(Path::new(&normalized)) || !belongs(actual) || normalized != normalize_win_path(actual)
+  {
+    return Err("WebView2 账号编号与实际资料目录不匹配".into());
+  }
+  Ok(())
 }
 
 #[cfg(windows)]
@@ -5117,6 +5123,32 @@ pub fn imported_cookie_to_set_cookie_header(spec: &ImportedCookieSpec) -> String
   header
 }
 
+#[cfg(all(desktop, not(target_os = "macos")))]
+fn delete_owned_profile_directory(app_data_dir: &Path, uuid: &str) -> Result<(), String> {
+  let parsed = Uuid::parse_str(uuid).map_err(|_| "账号编号无效，已阻止清理")?;
+  if parsed.hyphenated().to_string() != uuid { return Err("资料目录编号不规范，已阻止清理".into()); }
+  let root = app_data_dir.join("profiles");
+  let target = root.join(uuid);
+  for dir in [&root, &target] {
+    let meta = match std::fs::symlink_metadata(dir) {
+      Ok(m) => m,
+      Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+      Err(e) => return Err(format!("无法核对资料目录，{e}")),
+    };
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+      return Err("资料路径为链接或非目录，已阻止清理".into());
+    }
+    #[cfg(windows)]
+    {
+      use std::os::windows::fs::MetadataExt;
+      if meta.file_attributes() & 0x400 != 0 {
+        return Err("资料目录为重解析点，已阻止清理".into());
+      }
+    }
+  }
+  std::fs::remove_dir_all(target).map_err(|e| format!("资料目录被占用或无法删除，{e}"))
+}
+
 #[cfg(desktop)]
 pub async fn delete_desktop_profile(
   app: &tauri::AppHandle,
@@ -5206,12 +5238,10 @@ pub async fn delete_desktop_profile(
   #[cfg(not(target_os = "macos"))]
   {
     let _ = (app, parsed);
-    let profile_dir = app_data_dir.join("profiles").join(uuid_str);
-    if profile_dir.exists() {
-      std::fs::remove_dir_all(&profile_dir)
-        .map_err(|e| format!("清理资料目录被占用或失败: {e}"))?;
-    }
-    Ok(())
+    let root = app_data_dir.to_path_buf();
+    let id = uuid_str.to_owned();
+    tokio::task::spawn_blocking(move || delete_owned_profile_directory(&root, &id)).await
+      .map_err(|_| "目录清理任务中断，请重试".to_string())?
   }
 }
 
@@ -7650,6 +7680,21 @@ mod tests {
 
   #[cfg(windows)]
   #[test]
+  fn windows_profile_checks_account_and_directory_independently() {
+    let a = Uuid::new_v4();
+    let b = Uuid::new_v4();
+    let dir = std::env::temp_dir().join("profiles");
+    let da = dir.join(a.to_string());
+    let db = dir.join(b.to_string());
+    assert!(verify_windows_profile_folder(a, &da, &da).is_ok());
+    assert!(verify_windows_profile_folder(a, &da, &db).is_err());
+    assert!(verify_windows_profile_folder(a, &db, &db).is_err());
+    assert!(verify_windows_profile_folder(a, &da, &dir.join("other").join(a.to_string())).is_err());
+    assert!(verify_windows_profile_folder(a, &da, Path::new(&a.to_string())).is_err());
+  }
+
+  #[cfg(windows)]
+  #[test]
   fn windows_proxy_args_and_error_matching() {
     let url80 = parse_account_proxy("http://proxy.local:80").unwrap().unwrap();
     let args80 = windows_proxy_browser_args(&url80);
@@ -8179,33 +8224,20 @@ pub async fn probe_ip_purity_with_proxy(
   if let Some(cached) = lookup_cached_ip_purity(&ip) {
     return Some(cached);
   }
-  if let Some(proxy_raw) = raw_proxy.map(str::trim).filter(|s| !s.is_empty()) {
-    if let Ok(Some(proxy_url)) = parse_account_proxy(proxy_raw) {
-      let effective = if skip_system_proxy {
-        crate::proxy_bridge::resolve_local_http_proxy_direct(&proxy_url).ok()
-      } else {
-        crate::proxy_bridge::resolve_local_http_proxy(&proxy_url).ok()
-      };
-      if let Some(eff_url) = effective {
-        if let Ok(proxy) = reqwest::Proxy::all(eff_url.as_str()) {
-          if let Ok(client) = new_reqwest_client_builder()
-            .user_agent("curl/8.7.1")
-            .no_proxy()
-            .proxy(proxy)
-            .connect_timeout(std::time::Duration::from_secs(4))
-            .timeout(std::time::Duration::from_secs(6))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-          {
-            if let Some(report) = probe_ip_purity_with_client(&ip, &client).await {
-              return Some(report);
-            }
-          }
-        }
-      }
-    }
+  // Never retry a failed account or pool probe over the machine's default route.
+  let mut builder = new_reqwest_client_builder();
+  if let Some(raw) = raw_proxy.map(str::trim).filter(|s| !s.is_empty()) {
+    let upstream = parse_account_proxy(raw).ok()??;
+    let effective = if skip_system_proxy {
+      crate::proxy_bridge::resolve_local_http_proxy_direct(&upstream)
+    } else {
+      crate::proxy_bridge::resolve_local_http_proxy(&upstream)
+    }.ok()?;
+    builder = builder.no_proxy().proxy(reqwest::Proxy::all(effective.as_str()).ok()?);
+  } else if skip_system_proxy {
+    builder = builder.no_proxy();
   }
-  let client = new_reqwest_client_builder()
+  let client = builder
     .user_agent("curl/8.7.1")
     .connect_timeout(std::time::Duration::from_secs(4))
     .timeout(std::time::Duration::from_secs(6))
@@ -8480,4 +8512,35 @@ async fn probe_ip_purity_with_client(ip: &str, client: &reqwest::Client) -> Opti
   };
   cache_ip_purity(&ip, &report);
   Some(report)
+}
+
+#[cfg(all(test, desktop, not(target_os = "macos")))]
+#[test]
+fn account_directory_cleanup_is_scoped_and_retryable() {
+  let dir = std::env::temp_dir().join(format!("profile-test-{}", Uuid::new_v4()));
+  let root = dir.join("profiles");
+  let a = Uuid::new_v4().to_string();
+  let b = Uuid::new_v4().to_string();
+  std::fs::create_dir_all(root.join(&b)).unwrap();
+  std::fs::write(root.join(&b).join("keep"), "B").unwrap();
+  std::fs::write(root.join(&a), "unexpected").unwrap();
+  assert!(delete_owned_profile_directory(&dir, "../").is_err());
+  assert!(delete_owned_profile_directory(&dir, &a).is_err());
+  assert!(root.join(&a).exists());
+  std::fs::remove_file(root.join(&a)).unwrap();
+  std::fs::create_dir(root.join(&a)).unwrap();
+  std::fs::write(root.join(&a).join("test"), "A").unwrap();
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::OpenOptionsExt;
+    let handle = std::fs::OpenOptions::new().read(true).share_mode(0)
+      .open(root.join(&a).join("test")).unwrap();
+    assert!(delete_owned_profile_directory(&dir, &a).is_err());
+    drop(handle);
+  }
+  delete_owned_profile_directory(&dir, &a).unwrap();
+  delete_owned_profile_directory(&dir, &a).unwrap();
+  assert!(!root.join(&a).exists());
+  assert_eq!(std::fs::read_to_string(root.join(&b).join("keep")).unwrap(), "B");
+  std::fs::remove_dir_all(dir).unwrap();
 }

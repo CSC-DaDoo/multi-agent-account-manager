@@ -258,6 +258,51 @@ type PoolListenerEntry = (
 );
 static POOL_ACCOUNT_MAP: OnceLock<Mutex<HashMap<String, PoolListenerEntry>>> = OnceLock::new();
 
+// One lifetime per account and route revision. Dropping the *only* sender
+// closes every old receiver, including operations waiting in background queues.
+type RouteVersions = HashMap<String, tokio::sync::watch::Sender<()>>;
+static ROUTE_VERSIONS: OnceLock<Mutex<RouteVersions>> = OnceLock::new();
+
+#[derive(Clone, Debug)]
+pub(crate) struct AccountRouteGuard(tokio::sync::watch::Receiver<()>);
+
+impl PartialEq for AccountRouteGuard {
+  fn eq(&self, other: &Self) -> bool { self.0.same_channel(&other.0) }
+}
+impl Eq for AccountRouteGuard {}
+
+impl AccountRouteGuard {
+  pub(crate) fn is_current(&self) -> bool { self.0.has_changed().is_ok() }
+
+  pub(crate) async fn run<F: std::future::Future>(&self, work: F) -> Result<F::Output, String> {
+    let mut revision = self.0.clone();
+    tokio::select! {
+      biased;
+      _ = revision.changed() => Err("账号网络已更改，旧连接已停止。请先查询原任务状态。".into()),
+      value = work => Ok(value),
+    }
+  }
+}
+
+pub(crate) fn account_route_guard(uuid: &str) -> AccountRouteGuard {
+  let mut versions = ROUTE_VERSIONS.get_or_init(Default::default)
+    .lock().unwrap_or_else(|e| e.into_inner());
+  AccountRouteGuard(versions.entry(uuid.to_owned())
+    .or_insert_with(|| tokio::sync::watch::channel(()).0).subscribe())
+}
+
+pub(crate) fn invalidate_account_route(uuid: &str) {
+  // Match resolve_pool_http_proxy's lock order. A new config must never
+  // silently repoint an old WebView or an established CONNECT tunnel.
+  let mut listeners = POOL_ACCOUNT_MAP.get_or_init(Default::default)
+    .lock().unwrap_or_else(|e| e.into_inner());
+  if let Some((_, _, _, alive, _)) = listeners.remove(uuid) {
+    alive.store(false, Ordering::Release);
+  }
+  ROUTE_VERSIONS.get_or_init(Default::default)
+    .lock().unwrap_or_else(|e| e.into_inner()).remove(uuid);
+}
+
 fn now_unix_ms() -> u64 {
   std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)
@@ -463,6 +508,7 @@ pub fn resolve_pool_http_proxy(
     dynamic_rotating,
   )));
   let state_for_task = Arc::clone(&state_arc);
+  let route = account_route_guard(account_uuid);
   tauri::async_runtime::spawn(async move {
     let Ok(listener) = TcpListener::from_std(std_listener) else {
       alive_for_task.store(false, Ordering::Release);
@@ -470,12 +516,14 @@ pub fn resolve_pool_http_proxy(
     };
     let mut consecutive_errs: u32 = 0;
     loop {
-      match listener.accept().await {
+      let Ok(accepted) = route.run(listener.accept()).await else { break };
+      match accepted {
         Ok((stream, _)) => {
           consecutive_errs = 0;
           let st = Arc::clone(&state_for_task);
+          let connection_route = route.clone();
           tauri::async_runtime::spawn(async move {
-            if let Err(err) = handle_pool_client(stream, st).await {
+            if let Ok(Err(err)) = connection_route.run(handle_pool_client(stream, st)).await {
               record_bridge_error(local_port, &err);
             }
           });
@@ -2091,6 +2139,24 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[tokio::test]
+  async fn route_change_cancels_only_old_account_operations() {
+    let a = account_route_guard("test-route-a");
+    let b = account_route_guard("test-route-b");
+    let in_flight = a.clone();
+    let pending = tokio::spawn(async move { in_flight.run(std::future::pending::<()>()).await });
+    tokio::task::yield_now().await;
+    invalidate_account_route("test-route-a");
+    let fresh = account_route_guard("test-route-a");
+    assert_ne!(a, fresh);
+    assert!(!a.is_current() && fresh.is_current() && b.is_current());
+    assert!(tokio::time::timeout(Duration::from_secs(1), pending).await.unwrap().unwrap().is_err());
+    assert!(a.run(async { panic!("old transfer was started") }).await.is_err());
+    assert_eq!(b.run(async { 42 }).await, Ok(42));
+    invalidate_account_route("test-route-a");
+    invalidate_account_route("test-route-b");
+  }
 
   #[test]
   fn bulk_refresh_cannot_replace_or_reactivate_a_pinned_route() {

@@ -568,6 +568,40 @@ async fn set_account_lightweight_chat(
 }
 
 #[tauri::command]
+async fn muse_site_permissions(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+  instance: u64,
+  change: Option<serde_json::Value>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以管理网站权限".into());
+  }
+  #[cfg(windows)]
+  {
+    let edit = change.map(serde_json::from_value).transpose().map_err(|e|e.to_string())?;
+    let report = mgr.muse_site_permissions(&app, uuid, instance, edit).await?;
+    serde_json::to_value(report).map_err(|e|e.to_string())
+  }
+  #[cfg(not(windows))]
+  { let _ = (app,mgr,uuid,instance,change); Err("网站权限管理需要 Windows WebView2".into()) }
+}
+
+#[tauri::command]
+async fn refresh_muse_pool(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" { return Err("请在账号管理页刷新预热池".into()); }
+  #[cfg(desktop)]
+  mgr.refresh_muse_web_tasks(&app).await;
+  Ok(mgr.get_snapshot().await)
+}
+
+#[tauri::command]
 async fn prewarm_account(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -736,21 +770,36 @@ async fn export_protocol_capture(
 }
 
 #[tauri::command]
+async fn retry_muse_cleanup(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  uuid: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" { return Err("请在账号管理页重试清理".into()); }
+  mgr.retry_muse_cleanup(&app, &uuid).await
+}
+
+#[tauri::command]
 async fn remove_account(
   app: AppHandle,
+  webview: tauri::Webview,
   mgr: State<'_, Arc<SessionManager>>,
   provider_id: String,
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
+  if cfg!(desktop) && webview.label() != "manager" { return Err("请在账号管理页移除账号".into()); }
   mgr.remove_account(&app, &provider_id, &uuid).await
 }
 
 #[tauri::command]
 async fn batch_remove_accounts(
   app: AppHandle,
+  webview: tauri::Webview,
   mgr: State<'_, Arc<SessionManager>>,
   account_keys: Vec<storage::AccountKey>,
 ) -> Result<ManagerSnapshot, String> {
+  if cfg!(desktop) && webview.label() != "manager" { return Err("请在账号管理页移除账号".into()); }
   mgr.batch_remove_accounts(&app, &account_keys).await
 }
 
@@ -1639,6 +1688,24 @@ async fn save_proxy_pool(
       account_node_assignments,
     )
     .await
+}
+
+#[tauri::command]
+async fn inspect_muse_route(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+  uuid: String, stop_id: Option<String>, lookup_id: Option<String>,
+) -> Result<serde_json::Value, String> {
+  if webview.label() != "manager" { return Err("仅管理页可以检查账号网络任务".into()); }
+  #[cfg(desktop)]
+  {
+    let tasks = mgr.inspect_muse_route(&app, uuid, stop_id, lookup_id).await?;
+    serde_json::to_value(tasks).map_err(|_| "无法读取账号任务".to_string())
+  }
+  #[cfg(not(desktop))]
+  {
+    let _ = (app, mgr, uuid, stop_id, lookup_id);
+    Ok(serde_json::json!([]))
+  }
 }
 
 #[tauri::command]
@@ -3302,6 +3369,17 @@ async fn save_cached_media_to_downloads(
 }
 
 #[tauri::command]
+async fn preview_account_media(
+  app: AppHandle, mgr: State<'_, Arc<SessionManager>>, webview: tauri::Webview,
+  url: String, provider_id: String, account_uuid: String,
+) -> Result<CachedMediaPayload, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以预览附件".to_string());
+  }
+  mgr.preview_account_media(&app, url, provider_id, account_uuid).await
+}
+
+#[tauri::command]
 async fn save_media_url_to_downloads(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -4755,6 +4833,7 @@ pub fn run() {
       update_relay_proxy_settings,
       fetch_subscription_nodes,
       save_proxy_pool,
+      inspect_muse_route,
       rotate_account_proxy_session,
       delete_proxy_pool,
       test_proxy_pool,
@@ -4789,6 +4868,8 @@ pub fn run() {
       clear_cue_direct_chat,
       set_account_lightweight_chat,
       prewarm_account,
+      refresh_muse_pool,
+      muse_site_permissions,
       batch_set_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,
@@ -4801,6 +4882,7 @@ pub fn run() {
       export_protocol_capture,
       remove_account,
       batch_remove_accounts,
+      retry_muse_cleanup,
       reorder_accounts,
       batch_set_account_group,
       rename_account_group,
@@ -4855,6 +4937,7 @@ pub fn run() {
       load_cached_media,
       load_chat_history,
       save_cached_media_to_downloads,
+      preview_account_media,
       save_media_url_to_downloads,
       stage_dropped_attachment_chunk,
       apply_studio_workflow_from_chat,

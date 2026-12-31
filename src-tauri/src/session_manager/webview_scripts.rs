@@ -1023,6 +1023,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     }
 
     window.__maamVerifySession = async (force) => {
+      if (window.__maamPauseChecks === true) return;
       if (authCheck.inflight) return;
       const now = Date.now();
       if (!force && authCheck.checkedAt && now - authCheck.checkedAt < 12000) return;
@@ -1225,6 +1226,7 @@ pub(super) const LOGIN_CAPTURE_INIT_JS: &str = r#"(() => {
     };
 
     window.__maamRefreshBackendQuota = async (force) => {
+      if (window.__maamPauseChecks === true) return;
       if (window.__maamQuotaInflight) return;
       const now = Date.now();
       if (!force && window.__maamQuotaFetchedAt && now - window.__maamQuotaFetchedAt < 90000) return;

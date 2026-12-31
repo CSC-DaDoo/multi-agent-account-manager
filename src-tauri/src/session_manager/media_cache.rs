@@ -1606,6 +1606,9 @@ impl SessionManager {
         .and_then(ProviderId::parse);
       let mut proxy_url: Option<Url> = None;
       let mut base_key: Option<AccountKey> = None;
+      if account_uuid.as_deref().is_some_and(|s| !s.trim().is_empty()) && resolved_pid.is_none() {
+        return Err("媒体所属账号的服务标识缺失，请重新打开原会话。".to_string());
+      }
       if let (Some(pid), Some(uid)) = (
         resolved_pid.clone(),
         account_uuid
@@ -1614,21 +1617,15 @@ impl SessionManager {
           .filter(|s| !s.is_empty()),
       ) {
         let locked = self.inner.lock().await;
-        if let Some(acc) = locked
+        let key = base_account_key(&AccountKey { provider_id: pid, uuid: uid.to_string() });
+        let acc = locked
           .store
           .accounts
           .iter()
-          .find(|a| a.provider_id == pid && a.uuid == uid)
-          .cloned()
-        {
-          proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)
-            .ok()
-            .flatten();
-          base_key = Some(base_account_key(&AccountKey {
-            provider_id: pid,
-            uuid: uid.to_string(),
-          }));
-        }
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .ok_or_else(|| "媒体所属账号已不存在，下载已暂停。".to_string())?;
+        proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
+        base_key = Some(key);
       }
       let cookie_header = if let Some(ref key) = base_key {
         let pid = &key.provider_id;

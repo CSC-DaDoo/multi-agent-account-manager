@@ -3477,6 +3477,8 @@ impl SessionManager {
     auto_approve: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
     shared_ip_warning_enabled: Option<bool>,
+    muse_warm: Option<crate::storage::MuseWarmSettings>,
+    muse_privacy: Option<crate::storage::MusePrivacySettings>,
     max_warm_desktop_views: Option<u8>,
     idle_reclaim_mins: Option<u16>,
     silent_sync_interval_mins: Option<u16>,
@@ -3570,7 +3572,7 @@ impl SessionManager {
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
 
-    let (snap, warm_labels, suspended_labels, should_trigger_prewarm) = {
+    let (snap, warm_labels, suspended_labels, paused_labels, should_trigger_prewarm) = {
       let mut locked = self.inner.lock().await;
       let previous = locked.store.settings.clone();
       let next_prevent_sleep = prevent_sleep.unwrap_or(previous.prevent_sleep);
@@ -3675,6 +3677,16 @@ impl SessionManager {
       locked.store.settings.auto_approve = next_auto_approve;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.shared_ip_warning_enabled = next_shared_ip_warning;
+      if let Some(prefs) = muse_privacy {
+        #[cfg(windows)]
+        crate::platform::set_muse_privacy(&prefs);
+        locked.store.settings.muse_privacy = prefs;
+      }
+      if let Some(mut prefs) = muse_warm {
+        prefs.normalize();
+        prefs.idle_floor = prefs.idle_floor.min(next_max_warm);
+        locked.store.settings.muse_warm = prefs;
+      }
       locked.store.settings.max_warm_desktop_views = next_max_warm;
       locked.store.settings.idle_reclaim_mins = next_idle_reclaim;
       locked.store.settings.silent_sync_interval_mins = next_interval;
@@ -3717,7 +3729,7 @@ impl SessionManager {
             let group = Self::proxy_group_for_key(&locked, &k);
             if !seen_groups.insert(group)
               && locked.in_flight_group_members.get(&k).copied().unwrap_or(0) == 0
-              && !needs_auth_members.contains(&k)
+              && !Self::muse_warm_protected(&locked, &k, &needs_auth_members)
             {
               if let Some(entry) = locked.warm_pool.remove(&k) {
                 Self::close_warm_entry(app, entry);
@@ -3734,12 +3746,17 @@ impl SessionManager {
       #[cfg(desktop)]
       crate::platform::set_prevent_sleep(next_prevent_sleep);
       crate::observability::set_telemetry_enabled(next_telemetry_enabled);
+      #[cfg(desktop)]
+      {
+        *self.paused_muse_views.write().unwrap_or_else(|e| e.into_inner()) =
+          locked.store.settings.muse_warm.paused.iter().cloned().collect();
+      }
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
       #[cfg(desktop)]
-      let (labels, suspended_labels) = {
+      let (labels, suspended_labels, paused_labels) = {
         let labels = locked
           .warm_pool
           .values()
@@ -3751,16 +3768,22 @@ impl SessionManager {
           .filter(|e| e.suspended.load(Ordering::SeqCst))
           .map(|e| e.webview_label.clone())
           .collect::<std::collections::HashSet<_>>();
-        (labels, suspended)
+        let paused = locked.warm_pool.values()
+          .filter(|e| locked.store.settings.muse_warm.paused.contains(&e.account_key.uuid))
+          .flat_map(|e| std::iter::once(e.webview_label.clone()).chain(e.popup_label.clone()))
+          .collect::<HashSet<_>>();
+        (labels, suspended, paused)
       };
       #[cfg(not(desktop))]
-      let (labels, suspended_labels): (Vec<String>, std::collections::HashSet<String>) =
-        (Vec::new(), std::collections::HashSet::new());
+      let (labels, suspended_labels, paused_labels): (Vec<String>, HashSet<String>, HashSet<String>) =
+        (Vec::new(), HashSet::new(), HashSet::new());
       (
         Self::snapshot_from_locked(&locked),
         labels,
         suspended_labels,
+        paused_labels,
         (previous.isolate_same_proxy_keep_alive && !next_isolate)
+          || (!previous.muse_warm.refill && locked.store.settings.muse_warm.refill)
           || next_max_warm > previous.max_warm_desktop_views,
       )
     };
@@ -3775,7 +3798,11 @@ impl SessionManager {
         if label == "manager" || suspended_labels.contains(&label) {
           continue;
         }
-        let _ = wv.eval(&sync_js);
+        if paused_labels.contains(&label) {
+          let _ = wv.eval("window.__maamPauseChecks = true; window.__maamAutoApprove = false; window.__maamSyncAutoApproveWatcher?.();");
+        } else {
+          let _ = wv.eval(&format!("window.__maamPauseChecks = false; {sync_js}"));
+        }
       }
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
       if should_trigger_prewarm {
@@ -3789,7 +3816,7 @@ impl SessionManager {
     #[cfg(not(desktop))]
     {
       Self::apply_ui_zoom_to_webviews(app, snap.settings.ui_zoom_percent, &warm_labels);
-      let _ = (warm_labels, suspended_labels, should_trigger_prewarm);
+      let _ = (warm_labels, suspended_labels, paused_labels, should_trigger_prewarm);
     }
 
     if snap.settings.reply_notification_enabled {

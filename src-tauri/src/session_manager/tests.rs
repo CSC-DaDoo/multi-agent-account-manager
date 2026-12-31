@@ -38,6 +38,17 @@
     }
   }
 
+  #[cfg(desktop)]
+  #[test]
+  fn newer_sync_sections_stop_the_import_instead_of_disappearing() {
+    let mut payload = serde_json::json!({
+      "schemaVersion": 1, "exportedAtMs": 12, "sourcePlatform": "ios", "accounts": []
+    });
+    assert!(serde_json::from_value::<crate::sync_bundle::SyncBundlePayload>(payload.clone()).is_ok());
+    payload["futureAccountData"] = serde_json::json!({"v": 123});
+    assert!(serde_json::from_value::<crate::sync_bundle::SyncBundlePayload>(payload).is_err());
+  }
+
   #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));
@@ -74,16 +85,37 @@
     save_store_atomic(&store_path, &initial).unwrap();
 
     let mgr = SessionManager::new(temp_dir.clone());
+    {
+      let mut locked = mgr.inner.lock().await;
+      let key = AccountKey { provider_id: ProviderId::muse(), uuid: m1.to_string() };
+      let stamp = locked.store.accounts[0].auth_updated_at_ms;
+      assert!(SessionManager::same_login(&locked, &key, stamp));
+      locked.store.accounts[0].auth_updated_at_ms = stamp + 1;
+      assert!(!SessionManager::same_login(&locked, &key, stamp));
+      locked.store.accounts[0].auth_updated_at_ms = stamp;
+    }
     let snap = mgr
       .reorder_accounts("muse", vec![m3.to_string(), m1.to_string(), m2.to_string()])
       .await
       .unwrap();
     let aliases: Vec<&str> = snap.accounts.iter().map(|a| a.alias.as_str()).collect();
-    assert_eq!(aliases, vec!["m3", "h1", "m1", "m2", "h2"]);
+    let expected = if cfg!(desktop) { vec!["m3", "m1", "m2"] } else { vec!["m3", "h1", "m1", "m2", "h2"] };
+    assert_eq!(aliases, expected);
+    if cfg!(desktop) {
+      assert_eq!(snap.providers.len(), 1);
+      assert!(snap.providers[0].id.is_muse());
+    }
 
-    let reloaded = SessionManager::new(temp_dir.clone()).get_snapshot().await;
+    let reloaded_manager = SessionManager::new(temp_dir.clone());
+    let reloaded = reloaded_manager.get_snapshot().await;
     let reloaded_aliases: Vec<&str> = reloaded.accounts.iter().map(|a| a.alias.as_str()).collect();
-    assert_eq!(reloaded_aliases, vec!["m3", "h1", "m1", "m2", "h2"]);
+    assert_eq!(reloaded_aliases, expected);
+    {
+      let guard = reloaded_manager.inner.lock().await;
+      let all: Vec<_> = guard.store.accounts.iter().map(|a| a.alias.as_str()).collect();
+      assert_eq!(all, vec!["m3", "h1", "m1", "m2", "h2"]);
+    }
+    drop(reloaded_manager);
 
     assert!(mgr
       .reorder_accounts("muse", vec![m1.to_string(), m2.to_string()])
@@ -773,18 +805,23 @@
       .update_group_workflow("g-hybrid-1".to_string(), GroupWorkflowMode::Review, 3, None, None, None, None)
       .await
       .unwrap();
-    assert_eq!(wf_snap.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
-    assert_eq!(wf_snap.group_chats[0].max_relay_hops, 3);
+    assert_eq!(wf_snap.group_chats.is_empty(), cfg!(desktop));
+    {
+      let guard = mgr.inner.lock().await;
+      assert_eq!(guard.store.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
+      assert_eq!(guard.store.group_chats[0].max_relay_hops, 3);
+    }
 
     let reset_snap = mgr
       .reset_group_thread_binding("g-hybrid-1".to_string(), k3.clone())
       .await
       .unwrap();
-    assert!(reset_snap.group_chats[0].thread_bindings.is_empty());
+    assert_eq!(reset_snap.group_chats.is_empty(), cfg!(desktop));
+    assert!(mgr.inner.lock().await.store.group_chats[0].thread_bindings.is_empty());
 
     let del_snap = mgr.delete_external_agent(api_key.uuid).await.unwrap();
     assert_eq!(del_snap.external_agents.len(), 1);
-    assert!(!del_snap.group_chats[0].members.iter().any(|m| m.provider_id.is_api()));
+    assert!(!mgr.inner.lock().await.store.group_chats[0].members.iter().any(|m| m.provider_id.is_api()));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
@@ -1209,6 +1246,7 @@
     locked.warm_pool.insert(
       k1.clone(),
       WarmDesktopEntry {
+        pending_downloads: Default::default(),
         account_key: k1.clone(),
         view_instance_id: vid,
         webview_label: "wv-err-test".to_string(),
@@ -1353,6 +1391,7 @@
     locked.warm_pool.insert(
       key.clone(),
       WarmDesktopEntry {
+        pending_downloads: Default::default(),
         account_key: key.clone(),
         view_instance_id: vid,
         webview_label: "wv-soft-test".to_string(),
@@ -1585,6 +1624,7 @@
     locked.warm_pool.insert(
       key.clone(),
       WarmDesktopEntry {
+        pending_downloads: Default::default(),
         account_key: key.clone(),
         view_instance_id: vid,
         webview_label: "wv-pingpong".to_string(),
@@ -2724,28 +2764,29 @@
       .expect("batch set group");
     assert_eq!(snap.accounts[0].group_name.as_deref(), Some("工作组"));
     assert_eq!(snap.accounts[1].group_name, None);
-    assert_eq!(snap.accounts[2].group_name.as_deref(), Some("工作组"));
+    assert_eq!(mgr.inner.lock().await.store.accounts[2].group_name.as_deref(), Some("工作组"));
 
     let snap = mgr
       .rename_account_group("工作组", Some("主力组"), Some("muse"))
       .await
       .expect("provider scoped rename");
     assert_eq!(snap.accounts[0].group_name.as_deref(), Some("主力组"));
-    assert_eq!(snap.accounts[2].group_name.as_deref(), Some("工作组"));
+    assert_eq!(mgr.inner.lock().await.store.accounts[2].group_name.as_deref(), Some("工作组"));
 
     let snap = mgr
       .rename_account_group("主力组", None, None)
       .await
       .expect("dissolve group");
-    assert_eq!(snap.accounts.len(), 3);
+    assert_eq!(snap.accounts.len(), if cfg!(desktop) { 2 } else { 3 });
     assert_eq!(snap.accounts[0].group_name, None);
 
     let snap = mgr
       .batch_set_account_group(&[keys[1].clone()], Some("   "))
       .await
       .expect("clear group");
-    assert_eq!(snap.accounts[2].group_name, None);
-    assert_eq!(snap.accounts.len(), 3);
+    assert_eq!(mgr.inner.lock().await.store.accounts[2].group_name, None);
+    assert_eq!(mgr.inner.lock().await.store.accounts.len(), 3);
+    assert_eq!(snap.accounts.len(), if cfg!(desktop) { 2 } else { 3 });
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }
@@ -3035,12 +3076,17 @@
 
     let rel = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("约 3 天后重置"), now).unwrap();
     assert!((rel as i64 - (now + 3 * 86_400_000) as i64).abs() < 2_000);
+    // 2026-12-29 UTC. Do not let a calendar fixture expire as the clock advances.
+    let now = 1_798_502_400_000_u64;
     let iso = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("2026-12-31"), now);
     assert!(iso.is_some());
     let en = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("Dec 31"), now);
     assert!(en.is_some());
     let zh = super::accounts_proxy::parse_muse_weekly_reset_ms(Some("12月31日"), now);
     assert!(zh.is_some());
+    assert_eq!(zh, en);
+    assert_eq!(en, iso);
+    assert!(super::accounts_proxy::parse_muse_weekly_reset_ms(Some("2026-12-31"), iso.unwrap()).is_none());
 
     let _ = std::fs::remove_dir_all(&temp_dir);
   }

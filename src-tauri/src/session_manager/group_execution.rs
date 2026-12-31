@@ -77,11 +77,7 @@ impl SessionManager {
               return None;
             };
             match Self::resolve_account_effective_proxy(&locked.store, acc) {
-              Err(err) => Err(if cfg!(not(desktop)) {
-                SetupAbort::MobileError(format!("代理配置未就绪：{err}"))
-              } else {
-                SetupAbort::Fallback
-              }),
+              Err(err) => Err(SetupAbort::MobileError(format!("代理配置未就绪：{err}"))),
               Ok(proxy) => {
                 let group_opt = locked.store.group_chats.iter().find(|g| g.id == group_id);
                 let group_name = group_opt
@@ -442,20 +438,7 @@ impl SessionManager {
             .read_protocol_cookie_header_for_key(app, &next_key)
             .await
             .unwrap_or_default();
-          if !next_cookie.trim().is_empty() {
-            let next_proxy = {
-              let locked = self.inner.lock().await;
-              locked
-                .store
-                .accounts
-                .iter()
-                .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
-                .and_then(|a| {
-                  Self::resolve_account_effective_proxy(&locked.store, a)
-                    .ok()
-                    .flatten()
-                })
-            };
+          if let Some(next_proxy) = self.available_video_proxy(&next_key, &next_cookie).await {
             switch_count = switch_count.saturating_add(1);
             let _ = prog_tx.send(format!(
               "当前账号{reason}，按实时额度自动切换至 {next_alias} 发送..."
@@ -748,17 +731,8 @@ impl SessionManager {
           .read_protocol_cookie_header_for_key(app, &next_key)
           .await
           .unwrap_or_default();
-        if next_cookie.trim().is_empty() {
+        let Some(next_proxy) = self.available_video_proxy(&next_key, &next_cookie).await else {
           continue;
-        }
-        let next_proxy = {
-          let locked = self.inner.lock().await;
-          locked
-            .store
-            .accounts
-            .iter()
-            .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
-            .and_then(|a| Self::resolve_account_effective_proxy(&locked.store, a).ok().flatten())
         };
         switch_count = switch_count.saturating_add(1);
         let switch_msg = match limit_kind {
@@ -1246,7 +1220,7 @@ impl SessionManager {
             }
         }) {
           if let Some(spec) = resolve_provider(&acc.provider_id) {
-            let proxy = Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten();
+            let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else { continue };
             picked.push((
               acc.provider_id.clone(),
               acc.uuid.clone(),
@@ -2747,24 +2721,22 @@ impl SessionManager {
               })
               .unwrap_or_default();
             let base_key = base_account_key(member_key);
-            let proxy_url = {
+            let route = {
               let locked = self.inner.lock().await;
               Self::find_group_member_account_locked(&locked, member_key)
-                .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+                .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
             };
-            let cookie_header = self
-              .read_protocol_cookie_header_for_key(app, &base_key)
-              .await
-              .unwrap_or_default();
-            let (clean_text, cached_media) = self
-              .process_reply_text_and_media(
-                final_text,
-                collected_media,
-                &base_key.provider_id,
-                proxy_url.as_ref(),
-                &cookie_header,
-              )
-              .await;
+            let (clean_text, cached_media) = if let Some(proxy_url) = route {
+              let cookie_header = self
+                .read_protocol_cookie_header_for_key(app, &base_key)
+                .await
+                .unwrap_or_default();
+              self.process_reply_text_and_media(
+                final_text, collected_media, &base_key.provider_id, proxy_url.as_ref(), &cookie_header,
+              ).await
+            } else {
+              (format!("{final_text}\n\n[账号网络不可用，已暂停媒体下载]"), Vec::new())
+            };
             if !cached_media.is_empty() {
               self
                 .update_group_message_media(app, group_id, msg_id, cached_media)
@@ -3765,24 +3737,22 @@ impl SessionManager {
             })
             .unwrap_or_default();
           let base_key = base_account_key(member_key);
-          let proxy_url = {
+          let route = {
             let locked = self.inner.lock().await;
             Self::find_group_member_account_locked(&locked, member_key)
-              .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
+              .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
           };
-          let cookie_header = self
-            .read_protocol_cookie_header_for_key(app, &base_key)
-            .await
-            .unwrap_or_default();
-          let (clean_text, cached_media) = self
-            .process_reply_text_and_media(
-              final_text,
-              collected_media,
-              &base_key.provider_id,
-              proxy_url.as_ref(),
-              &cookie_header,
-            )
-            .await;
+          let (clean_text, cached_media) = if let Some(proxy_url) = route {
+            let cookie_header = self
+              .read_protocol_cookie_header_for_key(app, &base_key)
+              .await
+              .unwrap_or_default();
+            self.process_reply_text_and_media(
+              final_text, collected_media, &base_key.provider_id, proxy_url.as_ref(), &cookie_header,
+            ).await
+          } else {
+            (format!("{final_text}\n\n[账号网络不可用，已暂停媒体下载]"), Vec::new())
+          };
           if !cached_media.is_empty() {
             self
               .update_group_message_media(app, group_id, msg_id, cached_media)

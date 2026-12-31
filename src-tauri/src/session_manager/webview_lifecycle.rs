@@ -110,9 +110,10 @@ impl SessionManager {
     let key = AccountKey { provider_id, uuid };
     let label_opt = {
       let locked = self.inner.lock().await;
-      let auto_approve = locked.store.settings.auto_approve;
+      let paused = locked.store.settings.muse_warm.paused.contains(&key.uuid);
+      let auto_approve = locked.store.settings.auto_approve && !paused;
       locked.warm_pool.get(&key).map(|e| {
-        Self::resume_warm_entry_if_needed(app, e, auto_approve);
+        Self::resume_warm_entry_if_needed(app, e, auto_approve, paused);
         e.webview_label.clone()
       })
     };
@@ -736,12 +737,14 @@ impl SessionManager {
           .warm_pool
           .iter()
           .filter(|(k, entry)| {
-            (force || !entry.suspended.load(Ordering::SeqCst))
+            k.provider_id.is_muse()
+              && !locked.store.settings.muse_warm.paused.contains(&k.uuid)
+              && (force || !entry.suspended.load(Ordering::SeqCst))
               && (force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
           })
           .map(|(k, v)| {
             if force {
-              Self::resume_warm_entry_if_needed(app, v, auto_approve);
+              Self::resume_warm_entry_if_needed(app, v, auto_approve, false);
             }
             (k.clone(), v.webview_label.clone(), v.view_instance_id)
           })
@@ -843,7 +846,8 @@ impl SessionManager {
             .store
             .accounts
             .iter()
-            .filter(|a| a.auth_state == AuthState::Authenticated && !a.provider_id.is_cue())
+            .filter(|a| a.auth_state == AuthState::Authenticated && a.provider_id.is_muse()
+              && !locked.store.settings.muse_warm.paused.contains(&a.uuid))
             .map(|a| AccountKey {
               provider_id: a.provider_id.clone(),
               uuid: a.uuid.clone(),
@@ -869,52 +873,16 @@ impl SessionManager {
       }
 
       {
-        let (cue_uuids, lw_keys): (Vec<String>, Vec<AccountKey>) = {
+        let lw_keys: Vec<AccountKey> = {
           let locked = self.inner.lock().await;
-          let cues = locked
-            .store
-            .accounts
-            .iter()
-            .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated)
-            .map(|a| a.uuid.clone())
-            .collect();
-          let lws = locked
-            .store
-            .accounts
-            .iter()
-            .filter(|a| {
-              a.auth_state == AuthState::Authenticated
-                && a.lightweight_chat
-                && (a.provider_id.is_hark()
-                  || a.provider_id.is_muse()
-                  || a.provider_id.is_xiaodou()
-                  || a.provider_id.is_dot()
-                  || a.provider_id.is_gemini()
-                  || crate::agent_backend::is_plugin_protocol_capable(&a.provider_id))
-            })
-            .map(|a| AccountKey {
-              provider_id: a.provider_id.clone(),
-              uuid: a.uuid.clone(),
-            })
-            .collect();
-          (cues, lws)
+          locked.store.accounts.iter()
+            .filter(|a| a.provider_id.is_muse()
+              && a.auth_state == AuthState::Authenticated
+              && a.lightweight_chat
+              && !locked.store.settings.muse_warm.paused.contains(&a.uuid))
+            .map(|a| AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() })
+            .collect()
         };
-        for uuid in cue_uuids {
-          let sem_c = Arc::clone(&sync_sem);
-          let mgr_cue = Arc::clone(self);
-          let app_cue = app.clone();
-          tauri::async_runtime::spawn(async move {
-            let Ok(_permit) = sem_c.acquire_owned().await else {
-              return;
-            };
-            let _ = tokio::time::timeout(
-              std::time::Duration::from_secs(15),
-              mgr_cue.refresh_cue_account_status(&app_cue, &uuid),
-            )
-            .await;
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-          });
-        }
         for key in lw_keys {
           let sem_l = Arc::clone(&sync_sem);
           let mgr_lw = Arc::clone(self);
@@ -2110,6 +2078,16 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  fn checks_paused_for_view(&self, key: &AccountKey) -> bool {
+    self.paused_muse_views.read().map_or(true, |paused| paused.contains(&key.uuid))
+  }
+
+  #[cfg(desktop)]
+  fn approvals_enabled_for_view(&self, key: &AccountKey) -> bool {
+    self.auto_approve.load(Ordering::SeqCst) && !self.checks_paused_for_view(key)
+  }
+
+  #[cfg(desktop)]
   #[allow(clippy::too_many_arguments)]
   pub(super) fn build_desktop_account_webview(
     self: &Arc<Self>,
@@ -2126,6 +2104,7 @@ impl SessionManager {
     alive_flag: Arc<AtomicBool>,
     load_gen: Arc<AtomicU64>,
     desktop_bridge_js: &str,
+    pending_downloads: &PendingDesktopDownloads,
   ) -> tauri::webview::WebviewBuilder<tauri::Wry> {
     let alive_nav = Arc::clone(&alive_flag);
     let mgr_for_nav = Arc::clone(self);
@@ -2135,6 +2114,7 @@ impl SessionManager {
     let key_for_nav = key.clone();
     let wv_label_for_nav = webview_label.to_string();
 
+    let permission_uuid = key.uuid.clone();
     let alive_popup = Arc::clone(&alive_flag);
     let active_vid_popup = Arc::clone(&self.active_view_id);
     let visible_extra_popup = Arc::clone(&self.visible_extra_view_ids);
@@ -2189,14 +2169,12 @@ impl SessionManager {
       serde_json::json!(Self::LINK_SHIM_HOSTS),
     );
 
-    let pending_downloads: Arc<std::sync::Mutex<HashMap<String, VecDeque<(u64, PathBuf)>>>> =
-      Arc::new(std::sync::Mutex::new(HashMap::new()));
     let mgr_for_dl = Arc::clone(self);
     let app_for_dl = app.clone();
-    let pending_for_dl = Arc::clone(&pending_downloads);
+    let pending_for_dl = Arc::clone(pending_downloads);
     let mgr_for_popup_dl = Arc::clone(self);
     let app_for_popup_dl = app.clone();
-    let pending_for_popup_dl = Arc::clone(&pending_downloads);
+    let pending_for_popup_dl = Arc::clone(pending_downloads);
 
     let proto_capture_active = self.protocol_capture.load(Ordering::SeqCst);
     #[allow(unused_mut)]
@@ -2205,12 +2183,14 @@ impl SessionManager {
       tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
     )
     .disable_drag_drop_handler()
+    .on_permission_request(move |_, kind| platform::muse_permission(&permission_uuid, kind))
     .zoom_hotkeys_enabled(true)
     .focused(false)
     .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
     .initialization_script(&format!(
-      "window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
-      if self.auto_approve.load(Ordering::SeqCst) {
+      "window.__maamPauseChecks = {}; window.__maamAutoApprove = {}; window.__maamProtoCapture = {};",
+      self.checks_paused_for_view(&key_for_load),
+      if self.approvals_enabled_for_view(&key_for_load) {
         "true"
       } else {
         "false"
@@ -2422,6 +2402,7 @@ impl SessionManager {
       let key_popup_nav = key_for_popup.clone();
 
       let popup_title = Self::format_popup_title(&url);
+      let key_popup_load = key_for_popup.clone();
 
       let popup_mgr_dl = Arc::clone(&mgr_for_popup_dl);
       let popup_app_dl = app_for_popup_dl.clone();
@@ -2430,19 +2411,22 @@ impl SessionManager {
 
       let popup_auto_approve_js = format!(
         "window.__maamAutoApprove = {};",
-        if mgr_for_popup.auto_approve.load(Ordering::SeqCst) {
+        if mgr_for_popup.approvals_enabled_for_view(&key_for_popup) {
           "true"
         } else {
           "false"
         }
       );
+      let popup_uuid = key_for_popup.uuid.clone();
       let popup_builder = tauri::WebviewWindowBuilder::new(
         &app_for_popup,
         &popup_label,
         tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
       )
       .disable_drag_drop_handler()
+      // Use the opener's WebView2 environment, never the manager's default profile.
       .window_features(features)
+      .on_permission_request(move |_, kind| platform::muse_permission(&popup_uuid, kind))
       .initialization_script(&popup_auto_approve_js)
       .initialization_script(LOGIN_CAPTURE_INIT_JS.replace(
         "__MAAM_AUTO_APPROVE_WATCHER__",
@@ -2482,7 +2466,7 @@ impl SessionManager {
           if let Some(win) = app_popup_load.get_webview_window(&popup_label_for_load) {
             let sync_js = format!(
               "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-              if mgr_popup_load.auto_approve.load(Ordering::SeqCst) {
+              if mgr_popup_load.approvals_enabled_for_view(&key_popup_load) {
                 "true"
               } else {
                 "false"
@@ -2614,13 +2598,14 @@ impl SessionManager {
         tauri::webview::PageLoadEvent::Finished => {
           let sync_auto_js = format!(
             "(() => {{ try {{ window.__maamAutoApprove = {}; if (typeof window.__maamSyncAutoApproveWatcher === 'function') window.__maamSyncAutoApproveWatcher(); if (window.__maamAutoApprove && typeof window.__maamScanAutoApprove === 'function') window.__maamScanAutoApprove(); }} catch (_) {{}} }})()",
-            if mgr_for_load.auto_approve.load(Ordering::SeqCst) {
+            if mgr_for_load.approvals_enabled_for_view(&key_for_load) {
               "true"
             } else {
               "false"
             }
           );
-          let _ = wv.eval(&sync_auto_js);
+          let paused = mgr_for_load.checks_paused_for_view(&key_for_load);
+          let _ = wv.eval(&format!("window.__maamPauseChecks = {paused}; {sync_auto_js}"));
           if !handle_page_load {
             return;
           }
@@ -2737,7 +2722,7 @@ impl SessionManager {
   ) -> Result<(), String> {
     let main_win = app.get_window("main").ok_or_else(|| "主窗口不存在".to_string())?;
     let (init_pos, init_size) = Self::initial_hidden_child_rect(&main_win);
-    let (proxy_url, timezone, provider_spec, desktop_bridge_js) = {
+    let (proxy_url, timezone, provider_spec, desktop_bridge_js, pending_downloads) = {
         let locked = self.inner.lock().await;
         if !Self::is_view_instance_valid(&locked, key, view_instance_id) {
           return Ok(());
@@ -2773,6 +2758,7 @@ impl SessionManager {
           account.timezone.clone(),
           spec,
           bridge_js,
+          Arc::clone(&locked.warm_pool.get(key).ok_or("账号页面已关闭")?.pending_downloads),
         )
     };
     let build = || self.build_desktop_account_webview(
@@ -2789,6 +2775,7 @@ impl SessionManager {
         Arc::clone(alive_flag),
         Arc::clone(load_gen),
         &desktop_bridge_js,
+        &pending_downloads,
     );
     #[cfg(windows)]
     let webview = platform::create_windows_account_webview(
@@ -3298,6 +3285,7 @@ impl SessionManager {
           last_used_ms: now_ms(),
           proxy_timeout_deadline_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
+          pending_downloads: Default::default(),
           suspended: Arc::new(AtomicBool::new(false)),
         },
       );
@@ -3691,7 +3679,7 @@ impl SessionManager {
     account: AccountRecord,
     allow_evict_for_group: bool,
     min_capacity: Option<usize>,
-    ignore_proxy_conflict: bool,
+    _ignore_proxy_conflict: bool,
   ) -> Result<Option<(u64, tokio::sync::watch::Receiver<Result<bool, String>>)>, String> {
     let key = AccountKey {
       provider_id: account.provider_id,
@@ -3705,9 +3693,10 @@ impl SessionManager {
       if locked.store.pending_cleanup.contains(&key) {
         return Err("账号资料正在清理".to_string());
       }
-      if !allow_evict_for_group
-        && !ignore_proxy_conflict
-        && locked.store.settings.isolate_same_proxy_keep_alive
+      if !key.provider_id.is_muse() {
+        return Ok(None);
+      }
+      if locked.store.settings.isolate_same_proxy_keep_alive
         && Self::has_warm_proxy_conflict(&locked, &key)
       {
         return Ok(None);
@@ -3752,9 +3741,7 @@ impl SessionManager {
         .max(min_capacity.unwrap_or(0));
       if locked.store.pending_cleanup.contains(&key)
         || locked.warm_pool.len() >= max_warm
-        || (!allow_evict_for_group
-          && !ignore_proxy_conflict
-          && locked.store.settings.isolate_same_proxy_keep_alive
+        || (locked.store.settings.isolate_same_proxy_keep_alive
           && Self::has_warm_proxy_conflict(&locked, &key))
         || !locked.store.accounts.iter().any(|record| {
           record.provider_id == key.provider_id && record.uuid == key.uuid
@@ -3782,6 +3769,7 @@ impl SessionManager {
           last_used_ms: now_ms(),
           proxy_timeout_deadline_ms: 0,
           alive_flag: Arc::clone(&alive_flag),
+          pending_downloads: Default::default(),
           suspended: Arc::new(AtomicBool::new(false)),
         },
       );
@@ -3815,87 +3803,99 @@ impl SessionManager {
     app: &AppHandle,
     raw_provider: &str,
     raw_uuid: &str,
+    action: &str,
   ) -> Result<(), String> {
     #[cfg(not(desktop))]
     {
-      let _ = (app, raw_provider, raw_uuid);
+      let _ = (app, raw_provider, raw_uuid, action);
       Ok(())
     }
     #[cfg(desktop)]
     {
-      let Some(provider_id) = ProviderId::parse(raw_provider) else {
-        return Ok(());
+      let key = AccountKey {
+        provider_id: ProviderId::parse(raw_provider).ok_or("无效平台")?,
+        uuid: normalize_uuid(raw_uuid).ok_or("无效账号")?,
       };
-      let Some(uuid) = normalize_uuid(raw_uuid) else {
-        return Ok(());
-      };
-      if provider_id.is_external()
-        || provider_id.is_cue()
-        || provider_id.is_xiaodou()
-        || provider_id.is_dot()
-        || provider_id.is_gemini()
-        || crate::agent_backend::is_plugin_protocol_capable(&provider_id)
-        || crate::agent_backend::requires_fingerprint_browser(&provider_id)
-      {
-        return Ok(());
+      if !key.provider_id.is_muse() || !matches!(action, "manual" | "release" | "hover") {
+        return Err("仅支持 Muse 网页预热或释放".to_string());
       }
-      if !resolve_provider(&provider_id).is_some_and(|s| s.info.enabled) {
-        return Ok(());
-      }
-      let key = AccountKey { provider_id, uuid };
-      let acc_opt = {
+      let hover = action == "hover";
+      let acc = {
         let mut locked = self.inner.lock().await;
-        if locked.warm_pool.contains_key(&key)
-          || locked.store.pending_cleanup.contains(&key)
-          || (locked.store.settings.isolate_same_proxy_keep_alive
-            && Self::has_warm_proxy_conflict(&locked, &key))
+        if action == "release" {
+          if !locked.warm_pool.contains_key(&key) {
+            return Ok(());
+          }
+          let busy = Self::group_needs_auth_members(&locked);
+          if Self::muse_warm_protected(&locked, &key, &busy) {
+            return Err("当前页面正在使用、已固定或有待处理任务，暂时不能释放".to_string());
+          }
+          if let Some(entry) = locked.warm_pool.remove(&key) {
+            Self::close_warm_entry(app, entry);
+          }
+          let snap = Self::snapshot_from_locked(&locked);
+          drop(locked);
+          self.emit_snapshot(app, &snap);
+          return Ok(());
+        }
+        let prefs = &locked.store.settings.muse_warm;
+        if hover && (!prefs.hover || prefs.paused.contains(&key.uuid)) {
+          return Ok(());
+        }
+        if locked.warm_pool.contains_key(&key) {
+          return Ok(());
+        }
+        if locked.store.pending_cleanup.contains(&key)
+          || (locked.store.settings.isolate_same_proxy_keep_alive && Self::has_warm_proxy_conflict(&locked, &key))
         {
-          return Ok(());
+          return Err("账号资料待清理，或同一代理已有打开的页面".to_string());
         }
-        let Some(acc) = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid && !Self::uses_native_direct_stage(a))
-          .cloned()
-        else {
-          return Ok(());
-        };
+        let acc = locked.store.accounts.iter()
+          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+          .cloned().ok_or("账号已移除")?;
+        if Self::uses_native_direct_stage(&acc) || acc.auth_state != AuthState::Authenticated {
+          return Err("请先登录 Muse 并切换至网页模式".to_string());
+        }
+        Self::resolve_account_effective_proxy(&locked.store, &acc)?;
         let max_warm = Self::effective_max_warm_views(&locked.store.settings);
-        if locked.warm_pool.len() >= max_warm {
-          Self::evict_warm_pool_if_needed(
-            app,
-            &mut locked,
-            Some(&key),
-            max_warm.saturating_sub(1),
-          );
+        if !hover && locked.warm_pool.len() >= max_warm {
+          Self::evict_warm_pool_if_needed(app, &mut locked, Some(&key), max_warm.saturating_sub(1));
         }
         if locked.warm_pool.len() >= max_warm {
-          return Ok(());
+          return Err("预热池已满，请先释放空闲页面".to_string());
         }
-        Some(acc)
+        acc
       };
-      if let Some(acc) = acc_opt {
-        let mgr = Arc::clone(self);
-        let app_h = app.clone();
-        tauri::async_runtime::spawn(async move {
-          let _ = mgr.prewarm_desktop_account_with_limit(&app_h, acc, false).await;
-        });
-      }
+      let result = self.prewarm_desktop_account_with_limit(app, acc, false).await;
+      self.emit_snapshot(app, &self.get_snapshot().await);
+      result?.ok_or("无法预热，请检查容量及账号状态")?;
       Ok(())
     }
   }
 
-  #[cfg(desktop)]
   pub fn prewarm_next_cold_account(
     self: &Arc<Self>,
     app: &AppHandle,
+  ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+    self.prewarm_next_for_trigger(app, false)
+  }
+
+  #[cfg(desktop)]
+  pub(super) fn prewarm_next_for_trigger(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    startup: bool,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     Box::pin(async move {
       let next_cold = {
         let locked = mgr.inner.lock().await;
+        let prefs = &locked.store.settings.muse_warm;
+        let enabled = if startup { prefs.startup } else { prefs.refill };
+        if !enabled {
+          return;
+        }
         let in_flight = locked.warm_pool.values().filter(|e| !e.paint_ready).count();
         let max_warm = Self::effective_max_warm_views(&locked.store.settings);
         if locked.active_group_id.is_some()
@@ -3919,13 +3919,8 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &&AccountRecord| {
-            if a.provider_id.is_cue()
-              || a.provider_id.is_xiaodou()
-              || a.provider_id.is_dot()
-              || a.provider_id.is_gemini()
-              || crate::agent_backend::is_plugin_protocol_capable(&a.provider_id)
-              || crate::agent_backend::requires_fingerprint_browser(&a.provider_id)
-              || a.lightweight_chat
+            if !a.provider_id.is_muse() || a.lightweight_chat || a.auth_state != AuthState::Authenticated
+              || prefs.paused.contains(&a.uuid)
             {
               return false;
             }
@@ -3942,30 +3937,7 @@ impl SessionManager {
               && (!isolate_same_proxy
                 || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(&locked.store, a)))
           };
-          locked
-            .store
-            .accounts
-            .iter()
-            .filter(is_eligible_cold)
-            .find(|a| a.auth_state == AuthState::Authenticated && a.provider_id == locked.selected_provider_id)
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.auth_state == AuthState::Authenticated)
-            })
-            .or_else(|| {
-              locked
-                .store
-                .accounts
-                .iter()
-                .filter(is_eligible_cold)
-                .find(|a| a.provider_id == locked.selected_provider_id)
-            })
-            .or_else(|| locked.store.accounts.iter().find(is_eligible_cold))
-            .cloned()
+          locked.store.accounts.iter().find(is_eligible_cold).cloned()
         }
       };
 
@@ -3980,16 +3952,17 @@ impl SessionManager {
             locked.prewarm_failed.insert(failed_key);
           }
           tokio::time::sleep(std::time::Duration::from_millis(400)).await;
-          mgr.prewarm_next_cold_account(&app_handle).await;
+          mgr.prewarm_next_for_trigger(&app_handle, startup).await;
         }
       }
     })
   }
 
   #[cfg(not(desktop))]
-  pub fn prewarm_next_cold_account(
+  pub(super) fn prewarm_next_for_trigger(
     self: &Arc<Self>,
     _app: &AppHandle,
+    _startup: bool,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {})
   }
@@ -5038,6 +5011,7 @@ impl SessionManager {
         tauri::WebviewUrl::External("about:blank".parse().expect("valid blank url")),
       )
       .focused(false)
+      .on_permission_request(|_, _| tauri::webview::PermissionResponse::Deny)
       .on_navigation(|nav_url| {
         if nav_url.as_str() == "about:blank" {
           return true;
@@ -5188,7 +5162,8 @@ impl SessionManager {
                   e.webview_label.clone(),
                   e.popup_label.clone(),
                   is_visible,
-                  e.suspended.load(Ordering::SeqCst),
+                  e.suspended.load(Ordering::SeqCst)
+                    || (!is_visible && locked.store.settings.muse_warm.paused.contains(&key.uuid)),
                 ))
               } else {
                 None
@@ -5711,6 +5686,9 @@ impl SessionManager {
     }
 
     if store_changed {
+      if key.provider_id.is_muse() {
+        crate::protocol_muse::invalidate_account_caches(&key.uuid);
+      }
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
         target.alias = "待登录账号".to_string();
@@ -5742,12 +5720,29 @@ impl SessionManager {
       .await;
   }
 
+  // A delayed response belongs to the login that issued it, not a later re-login.
+  pub(super) fn same_login(locked: &InnerState, key: &AccountKey, stamp: u64) -> bool {
+    locked.store.accounts.iter().any(|a| a.provider_id == key.provider_id
+      && a.uuid == key.uuid && a.auth_updated_at_ms == stamp)
+  }
+
   pub(super) async fn apply_logged_out_state_with_reason(
     &self,
     app: &AppHandle,
     key: AccountKey,
     view_instance_id: u64,
     reason: &str,
+  ) {
+    self.apply_logout_for_login(app, key, view_instance_id, reason, None).await;
+  }
+
+  pub(super) async fn apply_logout_for_login(
+    &self,
+    app: &AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+    reason: &str,
+    login: Option<u64>,
   ) {
     {
       let locked = self.inner.lock().await;
@@ -5771,8 +5766,6 @@ impl SessionManager {
         return;
       }
     }
-    self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
-    self.invalidate_sync_cookie_cache(&base_account_key(&key));
     if key.provider_id.is_cue() {
       self.stop_cue_realtime_listener(&key.uuid);
     }
@@ -5781,6 +5774,12 @@ impl SessionManager {
     }
     let snap_opt = {
       let mut locked = self.inner.lock().await;
+      if login.is_some_and(|stamp| !Self::same_login(&locked, &key, stamp))
+        || !Self::is_view_instance_valid(&locked, &key, view_instance_id) {
+        return;
+      }
+      self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+      self.invalidate_sync_cookie_cache(&base_account_key(&key));
       let pdir = locked.app_data_dir.join("profiles").join(&key.uuid);
       Self::clear_deferred_windows_cookies(&pdir);
       Self::apply_logged_out_state_locked(&mut locked, &key, view_instance_id)
@@ -6172,8 +6171,29 @@ impl SessionManager {
     quota_pct_opt: Option<u8>,
     quota_detail_opt: Option<QuotaDetail>,
   ) -> (bool, bool) {
+    self.apply_metadata_for_login(app, key, view_instance_id, identity_opt, soft_identity_opt,
+      avatar_opt, quota_text_opt, quota_pct_opt, quota_detail_opt, None).await
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn apply_metadata_for_login(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    key: AccountKey,
+    view_instance_id: u64,
+    identity_opt: Option<String>,
+    soft_identity_opt: Option<String>,
+    avatar_opt: Option<String>,
+    quota_text_opt: Option<String>,
+    quota_pct_opt: Option<u8>,
+    quota_detail_opt: Option<QuotaDetail>,
+    login: Option<u64>,
+  ) -> (bool, bool) {
     let (snap_opt, became_authenticated, needs_cookie_check, fg_title, should_push_auth) = {
       let mut locked = self.inner.lock().await;
+      if login.is_some_and(|stamp| !Self::same_login(&locked, &key, stamp)) {
+        return (false, false);
+      }
       Self::apply_detected_metadata_locked(
         &mut locked,
         &key,
@@ -6188,6 +6208,9 @@ impl SessionManager {
     };
 
     if became_authenticated && view_instance_id > 0 {
+      if key.provider_id.is_muse() {
+        crate::protocol_muse::invalidate_account_caches(&key.uuid);
+      }
       self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
       self.invalidate_sync_cookie_cache(&base_account_key(&key));
       let pdir = {
@@ -6242,12 +6265,14 @@ impl SessionManager {
           let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
         }
       }
-      if became_authenticated && key.provider_id.is_muse() && view_instance_id > 0 {
+      if became_authenticated && key.provider_id.is_muse() && view_instance_id > 0
+        && !snap.settings.muse_warm.paused.contains(&key.uuid)
+      {
         let mgr_muse = Arc::clone(self);
         let app_muse = app.clone();
         let key_muse = key.clone();
         tauri::async_runtime::spawn(async move {
-          let (proxy_url, already_has_quota) = {
+          let (proxy_url, already_has_quota, login) = {
             let locked = mgr_muse.inner.lock().await;
             let Some(account) = locked
               .store
@@ -6261,7 +6286,7 @@ impl SessionManager {
             let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, account) else {
               return;
             };
-            (proxy, has_quota)
+            (proxy, has_quota, account.auth_updated_at_ms)
           };
           if already_has_quota {
             return;
@@ -6273,6 +6298,7 @@ impl SessionManager {
               if st.quota_text.is_some() || st.quota_percent.is_some() || st.quota_detail.is_some() {
                 let snap_opt = {
                   let mut locked = mgr_muse.inner.lock().await;
+                  if !Self::same_login(&locked, &key_muse, login) { return; }
                   Self::apply_detected_metadata_locked(
                     &mut locked,
                     &key_muse,

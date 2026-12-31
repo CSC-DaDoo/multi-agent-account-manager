@@ -30,6 +30,40 @@ fn emit_sync_progress(
   );
 }
 
+// The desktop picker is a projection. A replacement snapshot must never
+// interpret a hidden account as an explicit request to delete its data.
+fn archived_account_keys(accounts: &[AccountRecord]) -> HashSet<(ProviderId, String)> {
+  accounts.iter().filter(|a| !a.provider_id.is_muse())
+    .map(|a| (a.provider_id.clone(), a.uuid.to_ascii_lowercase())).collect()
+}
+
+fn ensure_archives_included(
+  archived: &HashSet<(ProviderId, String)>,
+  outgoing: &HashSet<(ProviderId, String)>,
+) -> Result<(), String> {
+  if !archived.is_subset(outgoing) {
+    return Err("发现未纳入本次上传的其他平台账号，已暂停覆盖云端快照。可先导出本地备份，或使用完整客户端合并后上传。".to_string());
+  }
+  Ok(())
+}
+
+fn validate_sync_compatibility(payload: &crate::sync_bundle::SyncBundlePayload) -> Result<(), String> {
+  if cfg!(desktop) && (payload.schema_version != 1 || payload.accounts.iter().any(|a|
+    ProviderId::parse(a.provider_id.as_str()).as_ref() != Some(&a.provider_id)
+      || normalize_uuid(&a.uuid).is_none()
+  )) {
+    return Err("此快照含当前版本无法识别的格式或账号，已停止合并和覆盖。请使用兼容版本处理原始备份。".to_string());
+  }
+  Ok(())
+}
+
+fn no_existing_snapshot(err: &str) -> bool {
+  err == "自建同步服务尚无云端快照"
+    || err.starts_with("远端尚无备份文件")
+    || err.starts_with("Cloudflare 槽位尚无备份文件")
+    || err.starts_with("GitHub Gist 中尚无文件 ")
+}
+
 fn should_accept_incoming_sync_cookie(
   existing_state: AuthState,
   existing_ts: u64,
@@ -602,6 +636,27 @@ impl SessionManager {
     include_full_config: bool,
   ) -> Result<ImportSyncBundleResponse, String> {
     let include_proxy = include_proxy || include_full_config;
+    validate_sync_compatibility(&payload)?;
+    // Validate before changing local state. An invalid incoming proxy is not
+    // permission to import an account on the system network.
+    if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
+      for incoming in &payload.accounts {
+        if !incoming.provider_id.is_muse() { continue; }
+        if incoming.proxy_pool_id.as_deref().is_some_and(|s| !s.trim().is_empty()) { continue; }
+        if incoming.proxy_pool_node_id.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+          return Err("同步数据中存在缺少代理池的固定节点，已暂停导入。".to_string());
+        }
+        let proxy = platform::parse_account_proxy(incoming.proxy_url.as_deref().unwrap_or_default())?;
+        if incoming.proxy_via_relay {
+          if proxy.is_none() {
+            return Err("同步数据中的中转账号缺少代理地址，已暂停导入。".to_string());
+          }
+          if let Some(relay) = incoming.proxy_relay_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            crate::singbox_sidecar::normalize_manual_relay_input(relay)?;
+          }
+        }
+      }
+    }
     let synced_plugin_refs: Vec<crate::storage::SyncedPluginRef> = payload
       .app_config
       .as_ref()
@@ -785,29 +840,17 @@ impl SessionManager {
         }
       }
 
-      let validate_pool_binding = |pools: &[ProxyPool],
-                                   raw_pool_id: Option<&str>,
+      // Preserve routing intent even if the pool or pinned node hasn't synced yet.
+      // The account resolver blocks requests until the exact binding is restored.
+      let normalize_pool_binding = |raw_pool_id: Option<&str>,
                                    raw_node_id: Option<&str>|
        -> (Option<String>, Option<String>) {
         let Some(pid) = raw_pool_id.map(str::trim).filter(|s| !s.is_empty()) else {
           return (None, None);
         };
-        let Some(pool) = pools.iter().find(|p| p.id == pid) else {
-          return (None, None);
-        };
         let node_id = raw_node_id
           .map(str::trim)
           .filter(|s| !s.is_empty())
-          .filter(|nid| {
-            if let Some(raw_manual) = nid.strip_prefix("manual:") {
-              pool.proxies.iter().any(|p| p == raw_manual)
-            } else {
-              pool
-                .subscription_nodes
-                .iter()
-                .any(|n| n.enabled && n.id == *nid)
-            }
-          })
           .map(ToString::to_string);
         (Some(pid.to_string()), node_id)
       };
@@ -860,8 +903,7 @@ impl SessionManager {
         };
         let (pool_id_valid, pool_node_id_valid) =
           if include_proxy && platform::SUPPORTS_ACCOUNT_PROXY {
-            validate_pool_binding(
-              &locked.store.proxy_pools,
+            normalize_pool_binding(
               incoming.proxy_pool_id.as_deref(),
               incoming.proxy_pool_node_id.as_deref(),
             )
@@ -1777,10 +1819,9 @@ impl SessionManager {
           .iter()
           .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         {
-          let eff = Self::resolve_account_effective_proxy(&locked.store, acc)
-            .ok()
-            .flatten();
-          crate::protocol_client::evict_protocol_http_client(eff.as_ref());
+          if let Ok(eff) = Self::resolve_account_effective_proxy(&locked.store, acc) {
+            crate::protocol_client::evict_protocol_http_client(eff.as_ref());
+          }
         }
         #[cfg(desktop)]
         {
@@ -1876,18 +1917,6 @@ impl SessionManager {
         skipped_cookie_accounts += 1;
         continue;
       };
-      let proxy_raw = {
-        let locked = self.inner.lock().await;
-        locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok().flatten())
-          .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
-          .map(|u| u.to_string())
-          .unwrap_or_default()
-      };
       let mut clear_hosts = spec.cookie_hosts();
       if key.provider_id.is_muse() {
         let has_meta_cookie = specs.iter().any(|c| {
@@ -1962,6 +1991,14 @@ impl SessionManager {
           continue;
         }
       }
+      let proxy_raw = match self.cookie_import_proxy(&key).await {
+        Ok(proxy) => proxy,
+        Err(err) => {
+          first_cookie_err.get_or_insert(err);
+          skipped_cookie_accounts += 1;
+          continue;
+        }
+      };
       match self
         .write_imported_cookies_to_store(app, &key, &url, &proxy_raw, &profile_dir, &specs, &clear_hosts)
         .await
@@ -2589,6 +2626,17 @@ impl SessionManager {
     )
     .await
     .map_err(|_| "后台正在执行云同步，请稍后几秒重试".to_string())?;
+    if cfg!(desktop) {
+      if let Some(keys) = account_keys.as_ref() {
+        let locked = self.inner.lock().await;
+        let selected = keys.iter().map(|k| k.trim().to_ascii_lowercase()).collect::<HashSet<_>>();
+        if locked.store.accounts.iter().any(|a| !a.provider_id.is_muse()
+          && !selected.contains(&format!("{}:{}", a.provider_id.as_str(), a.uuid).to_ascii_lowercase()))
+        {
+          return Err("当前选择未包含其他平台账号，已暂停覆盖上传。可继续导出本地备份。".to_string());
+        }
+      }
+    }
     emit_sync_progress(app, "push", "prepare", "正在检查待上传媒体与账号…", 10, false);
     if cfg.provider == CloudSyncProvider::SelfHosted {
       self
@@ -2607,63 +2655,66 @@ impl SessionManager {
         true,
       )
       .await?;
-    if cfg.provider == CloudSyncProvider::SelfHosted {
-      let has_missing = payload.accounts.iter().any(|acc| {
-        acc.auth_state != AuthState::LoggedOut
-          && resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled)
-          && !payload
-            .account_cookies
-            .get(&format!("{}:{}", acc.provider_id.as_str(), acc.uuid))
-            .is_some_and(|list| !list.is_empty())
-      });
-      if has_missing {
-        if let Ok(crate::self_hosted_sync::SnapshotPullOutcome::Downloaded {
-          payload: enc_remote,
-          ..
-        }) = crate::self_hosted_sync::pull_snapshot_with_revision(
-          app,
-          &cfg.url,
-          &cfg.auth_token,
-          None,
-        )
-        .await
-        {
-          if let Ok(remote_payload) =
-            Self::decrypt_sync_bundle_async(enc_remote, passphrase.clone()).await
-          {
-            let mut filled = 0usize;
+    let guard_selection = cfg!(desktop) && account_keys.is_some();
+    let outgoing = archived_account_keys(&payload.accounts);
+    if guard_selection {
+      let locked = self.inner.lock().await;
+      ensure_archives_included(&archived_account_keys(&locked.store.accounts), &outgoing)?;
+    }
+    let has_missing = cfg.provider == CloudSyncProvider::SelfHosted && payload.accounts.iter().any(|acc| {
+      acc.auth_state != AuthState::LoggedOut
+        && resolve_provider(&acc.provider_id).is_some_and(|s| s.info.enabled)
+        && !payload.account_cookies.get(&format!("{}:{}", acc.provider_id.as_str(), acc.uuid))
+          .is_some_and(|list| !list.is_empty())
+    });
+    let mut expected_revision = None;
+    // A new Gist has no previous snapshot. For existing destinations fail
+    // closed if the remote data cannot be read or safely represented.
+    if (guard_selection || has_missing)
+      && crate::sync_bundle::validate_cloud_sync_request_config(&cfg, true).is_ok()
+    {
+      let remote = if cfg.provider == CloudSyncProvider::SelfHosted {
+        match crate::self_hosted_sync::pull_snapshot_with_revision(app, &cfg.url, &cfg.auth_token, None).await {
+          Ok(crate::self_hosted_sync::SnapshotPullOutcome::Downloaded { payload, revision }) => {
+            expected_revision = (revision > 0).then_some(revision);
+            Ok(payload)
+          }
+          Ok(crate::self_hosted_sync::SnapshotPullOutcome::NotModified) => {
+            Err("未能核实云端快照，已暂停覆盖。".to_string())
+          }
+          Err(e) => Err(e),
+        }
+      } else {
+        crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await
+      };
+      match remote {
+        Ok(data) => {
+          let prior = Self::decrypt_sync_bundle_async(data, passphrase.clone()).await?;
+          if guard_selection {
+            ensure_archives_included(&archived_account_keys(&prior.accounts), &outgoing)?;
+          }
+          if has_missing {
             for acc in &payload.accounts {
-              if acc.auth_state == AuthState::LoggedOut {
-                continue;
-              }
-              let key_str = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
-              if payload
-                .account_cookies
-                .get(&key_str)
-                .is_some_and(|list| !list.is_empty())
+              let key = format!("{}:{}", acc.provider_id.as_str(), acc.uuid);
+              if acc.auth_state == AuthState::LoggedOut
+                || payload.account_cookies.get(&key).is_some_and(|list| !list.is_empty())
               {
                 continue;
               }
-              if let Some(specs) = remote_payload
-                .account_cookies
-                .get(&key_str)
-                .filter(|list| !list.is_empty())
-                .cloned()
-              {
-                self
-                  .sync_cookie_cache
-                  .lock()
-                  .unwrap_or_else(|e| e.into_inner())
-                  .insert(key_str.clone(), specs.clone());
-                payload.account_cookies.insert(key_str, specs);
-                filled += 1;
+              if let Some(specs) = prior.account_cookies.get(&key).filter(|list| !list.is_empty()) {
+                self.sync_cookie_cache.lock().unwrap_or_else(|e| e.into_inner())
+                  .insert(key.clone(), specs.clone());
+                payload.account_cookies.insert(key, specs.clone());
+                cookie_account_count = cookie_account_count.saturating_add(1);
               }
-            }
-            if filled > 0 {
-              cookie_account_count = cookie_account_count.saturating_add(filled);
             }
           }
         }
+        Err(e) if no_existing_snapshot(&e) => {
+          expected_revision = Some(0);
+        }
+        Err(e) if guard_selection => return Err(e),
+        Err(_) => {}
       }
     }
     let exported_at = payload.exported_at_ms;
@@ -2708,7 +2759,7 @@ impl SessionManager {
         &cfg.url,
         &cfg.auth_token,
         &encrypted,
-        None,
+        expected_revision,
       )
       .await?;
       (format!("{clean_base}/v1/snapshot"), None, (rev > 0).then_some(rev))
@@ -2806,8 +2857,10 @@ impl SessionManager {
         return Err(e);
       }
     };
-    crate::observability::record_feature("sync.pull");
     let pulled_hash = crate::sync_bundle::compute_sync_bundle_content_hash(&payload);
+    let exported_at = payload.exported_at_ms;
+    let mut imported = self.apply_sync_bundle(app, payload, include_proxy, include_full_config).await?;
+    crate::observability::record_feature("sync.pull");
     *self
       .last_pushed_bundle_hash
       .lock()
@@ -2817,7 +2870,6 @@ impl SessionManager {
       locked.store.settings.webdav.last_remote_revision = rev;
       let _ = locked.persist_metadata();
     }
-    let exported_at = payload.exported_at_ms;
     let _ = self
       .persist_cloud_sync_config(
         app,
@@ -2828,9 +2880,8 @@ impl SessionManager {
         Some("已从云端拉取并合并"),
       )
       .await;
-    self
-      .apply_sync_bundle(app, payload, include_proxy, include_full_config)
-      .await
+    imported.snapshot = self.get_snapshot().await;
+    Ok(imported)
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -3191,7 +3242,11 @@ impl SessionManager {
     bundle_json: String,
     passphrase: String,
   ) -> Result<crate::sync_bundle::SyncBundlePayload, String> {
-    tokio::task::spawn_blocking(move || crate::sync_bundle::decrypt_sync_bundle(&bundle_json, &passphrase))
+    tokio::task::spawn_blocking(move || {
+      let payload = crate::sync_bundle::decrypt_sync_bundle(&bundle_json, &passphrase)?;
+      validate_sync_compatibility(&payload)?;
+      Ok(payload)
+    })
       .await
       .map_err(|e| format!("解密任务中断: {e}"))?
   }
@@ -3652,6 +3707,8 @@ impl SessionManager {
         true
       })
     };
+    let mut remote_archives = HashSet::new();
+    let mut expected_revision = (cfg.last_remote_revision > 0).then_some(cfg.last_remote_revision);
     let mut remote_ts_seen = cfg.last_remote_exported_at_ms;
     let mut remote_cookies_fallback: std::collections::BTreeMap<
       String,
@@ -3685,30 +3742,32 @@ impl SessionManager {
       match precheck_res {
         Ok(None) => {}
         Ok(Some((encrypted_remote, pre_rev))) => {
-          if !encrypted_remote.trim().is_empty() {
+          if encrypted_remote.trim().is_empty() {
+            self.update_webdav_sync_meta(app, None, None, "云端快照内容为空，已暂停覆盖。".to_string(), None).await;
+            let outcome = CloudAutoPushOutcome::RetryableError;
+            record_outcome(&outcome);
+            return outcome;
+          }
+          {
             match Self::decrypt_sync_bundle_async(encrypted_remote, cfg.sync_passphrase.clone()).await {
               Ok(remote_payload) => {
+                expected_revision = pre_rev;
+                remote_archives = archived_account_keys(&remote_payload.accounts);
                 remote_cookies_fallback = remote_payload.account_cookies.clone();
-                if let Some(rev) = pre_rev {
-                  let mut locked = self.inner.lock().await;
-                  locked.store.settings.webdav.last_remote_revision = rev;
-                  let _ = locked.persist_metadata();
-                }
                 if remote_payload.exported_at_ms > remote_ts_seen {
-                  remote_ts_seen = remote_payload.exported_at_ms;
-                  if self
-                    .apply_sync_bundle(
-                      app,
-                      remote_payload,
-                      cfg.auto_include_proxy,
-                      cfg.auto_include_full_config,
-                    )
-                    .await
-                    .is_ok()
-                  {
-                    let mut locked = self.inner.lock().await;
-                    locked.notice = None;
+                  let merged_ts = remote_payload.exported_at_ms;
+                  if let Err(err) = self.apply_sync_bundle(
+                    app, remote_payload, cfg.auto_include_proxy, cfg.auto_include_full_config,
+                  ).await {
+                    self.update_webdav_sync_meta(
+                      app, None, None, format!("云端快照合并失败，已暂停自动上传。{err}"), None,
+                    ).await;
+                    let outcome = CloudAutoPushOutcome::RetryableError;
+                    record_outcome(&outcome);
+                    return outcome;
                   }
+                  remote_ts_seen = merged_ts;
+                  self.inner.lock().await.notice = None;
                 }
               }
               Err(dec_err) => {
@@ -3735,7 +3794,8 @@ impl SessionManager {
           }
         }
         Err(err) => {
-          if !(err.contains("404") || err.contains("尚无") || err.contains("不存在")) {
+          expected_revision = Some(0);
+          if !no_existing_snapshot(&err) {
             self
               .update_webdav_sync_meta(
                 app,
@@ -3791,6 +3851,15 @@ impl SessionManager {
         return outcome;
       }
     };
+
+    if cfg!(desktop) {
+      if let Err(err) = ensure_archives_included(&remote_archives, &archived_account_keys(&payload.accounts)) {
+        self.update_webdav_sync_meta(app, None, None, err, None).await;
+        let outcome = CloudAutoPushOutcome::RetryableError;
+        record_outcome(&outcome);
+        return outcome;
+      }
+    }
 
     #[cfg(any(windows, target_os = "linux"))]
     let mut cold_fill_budget: usize = if trigger == CloudAutoPushTrigger::Immediate {
@@ -3913,7 +3982,7 @@ impl SessionManager {
           &cfg.url,
           &cfg.auth_token,
           &encrypted,
-          None,
+          expected_revision,
         )
         .await
         .map(|(_, rev)| (None, (rev > 0).then_some(rev)))
@@ -6388,20 +6457,9 @@ impl SessionManager {
       let Ok(url) = Url::parse(&spec.info.entry_url) else {
         continue;
       };
-      let proxy_raw = {
-        let locked = self.inner.lock().await;
-        locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-          .and_then(|a| {
-            Self::resolve_account_effective_proxy(&locked.store, a)
-              .ok()
-              .flatten()
-              .map(|u| u.to_string())
-          })
-          .unwrap_or_default()
+      let Ok(proxy_raw) = self.cookie_import_proxy(&key).await else {
+        reload_keys.retain(|k| k != &key);
+        continue;
       };
       let clear_hosts = spec.cookie_hosts();
       #[cfg(any(windows, target_os = "linux"))]
@@ -6441,6 +6499,9 @@ impl SessionManager {
         .await
         .is_ok();
       if wrote {
+        if key.provider_id.is_muse() {
+          crate::protocol_muse::invalidate_account_caches(&key.uuid);
+        }
         if key.provider_id.is_plugin() {
           let dir = self.app_data_dir().await;
           crate::extensions::invalidate_plugin_session_tokens(&dir, &key.provider_id, &key.uuid);
@@ -6663,6 +6724,18 @@ impl SessionManager {
 mod tests {
   use super::{should_accept_incoming_sync_cookie, should_reload_live_view_after_cookie_sync};
   use crate::storage::AuthState;
+
+  #[test]
+  fn muse_projection_does_not_authorize_removing_archived_accounts() {
+    use super::{ensure_archives_included, no_existing_snapshot, HashSet, ProviderId};
+    let hidden = HashSet::from([(ProviderId::hark(), "legacy".to_string())]);
+    assert!(ensure_archives_included(&hidden, &HashSet::new()).is_err());
+    assert!(ensure_archives_included(&hidden, &hidden).is_ok());
+    assert!(ensure_archives_included(&HashSet::new(), &HashSet::new()).is_ok());
+    assert!(no_existing_snapshot("自建同步服务尚无云端快照"));
+    assert!(!no_existing_snapshot("自建同步登录已失效，请重新登录"));
+    assert!(!no_existing_snapshot("下载失败，HTTP 404"));
+  }
 
   #[test]
   fn should_accept_incoming_sync_cookie_and_skip_live_reload_for_authenticated() {

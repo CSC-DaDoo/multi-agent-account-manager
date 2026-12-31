@@ -255,7 +255,8 @@ impl SessionManager {
     let acc = store.accounts.iter().find(|a| {
       a.provider_id == pid && a.uuid == norm_uuid && a.auth_state != AuthState::LoggedOut
     })?;
-    let proxy_url = Self::resolve_account_effective_proxy(store, acc).ok().flatten();
+    // An invalid binding must never become a system-network brain target.
+    let proxy_url = Self::resolve_account_effective_proxy(store, acc).ok()?;
     let timezone = acc.timezone.clone().or_else(|| {
       acc.proxy_pool_id.as_deref().and_then(|pool_id| {
         store
@@ -945,7 +946,7 @@ impl SessionManager {
     {
       return false;
     }
-    let (proxy_url, profile_dir, bound_thread_url) = {
+    let (proxy_url, profile_dir, bound_thread_url, login) = {
       let locked = self.inner.lock().await;
       let Some(acc) = locked.store.accounts.iter().find(|a| {
         a.provider_id == key.provider_id
@@ -970,6 +971,7 @@ impl SessionManager {
         proxy,
         locked.app_data_dir.join("profiles").join(&key.uuid),
         bound_thread,
+        acc.auth_updated_at_ms,
       )
     };
     let cookie_header = if allow_cold_spawn {
@@ -1027,6 +1029,7 @@ impl SessionManager {
     }
     let changed = {
       let mut locked = self.inner.lock().await;
+      if !Self::same_login(&locked, &key, login) { return false; }
       Self::apply_quota_only_locked(&mut locked, &key, qt, qp, qd, persist_and_emit)
     };
     if changed && persist_and_emit {
@@ -1064,6 +1067,8 @@ impl SessionManager {
         .filter(|a| {
           a.auth_state == AuthState::Authenticated
             && !a.lightweight_chat
+            && (!cfg!(desktop) || (a.provider_id.is_muse()
+              && !locked.store.settings.muse_warm.paused.contains(&a.uuid)))
             && (a.provider_id.is_muse()
               || a.provider_id.is_hark()
               || a.provider_id.is_xiaodou()
@@ -1079,6 +1084,9 @@ impl SessionManager {
     for (idx, key) in keys.into_iter().enumerate() {
       if idx > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+      }
+      if cfg!(desktop) && self.inner.lock().await.store.settings.muse_warm.paused.contains(&key.uuid) {
+        continue;
       }
       if let Ok(true) = tokio::time::timeout(
         std::time::Duration::from_secs(20),
@@ -1183,6 +1191,11 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let (proxy_url, profile_dir, bound_thread_url, was_authenticated, auth_updated_at_ms) = {
       let locked = self.inner.lock().await;
+      if cfg!(desktop) && !emit_notice
+        && (!key.provider_id.is_muse() || locked.store.settings.muse_warm.paused.contains(&key.uuid))
+      {
+        return Ok(Self::snapshot_from_locked(&locked));
+      }
       let acc = locked
         .store
         .accounts
@@ -1315,21 +1328,13 @@ impl SessionManager {
       match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           let _ = self
-            .apply_detected_metadata(
-              app,
-              key.clone(),
-              0,
-              None,
-              None,
-              None,
-              st.quota_text,
-              st.quota_percent,
-              st.quota_detail,
-            )
+            .apply_metadata_for_login(app, key.clone(), 0, None, None, None,
+              st.quota_text, st.quota_percent, st.quota_detail, Some(auth_updated_at_ms))
             .await;
           #[cfg(target_os = "macos")]
           self.refresh_account_cookie_expiry(app, key.clone(), emit_notice).await;
           let mut locked = self.inner.lock().await;
+          if !Self::same_login(&locked, &key, auth_updated_at_ms) { return Ok(Self::snapshot_from_locked(&locked)); }
           locked.account_page_errors.remove(&key);
           if emit_notice {
             locked.notice = Some("已同步 Muse 轻量协议状态与额度".to_string());
@@ -1341,7 +1346,7 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
           self
-            .apply_logged_out_state_with_reason(app, key, 0, "muse_refresh_needs_auth")
+            .apply_logout_for_login(app, key, 0, "muse_refresh_needs_auth", Some(auth_updated_at_ms))
             .await;
           let mut locked = self.inner.lock().await;
           if emit_notice {
@@ -2438,6 +2443,23 @@ impl SessionManager {
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     include_history: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
+    self.send_direct_message_with_policy(
+      app, raw_provider, raw_uuid, raw_content, attachments, include_history, true,
+    ).await.map(|(snapshot, _)| snapshot)
+  }
+
+  /// MCP needs the exact placeholder ID even if another task is submitted concurrently.
+  #[allow(clippy::too_many_arguments)]
+  pub(crate) async fn send_direct_message_with_policy(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    raw_content: &str,
+    attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    include_history: Option<bool>,
+    allow_account_switch: bool,
+  ) -> Result<(ManagerSnapshot, String), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
     if !provider_id.is_cue()
       && !provider_id.is_hark()
@@ -2847,12 +2869,13 @@ impl SessionManager {
         last_remote_event_id,
         context_prompt,
         Some(user_msg_id),
-        assistant_msg_id,
+        assistant_msg_id.clone(),
         true,
+        allow_account_switch,
       );
     }
 
-    Ok(snap)
+    Ok((snap, assistant_msg_id))
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -2887,6 +2910,7 @@ impl SessionManager {
       user_msg_id,
       assistant_msg_id,
       allow_read_followup,
+      false,
     );
   }
 
@@ -3341,6 +3365,7 @@ impl SessionManager {
     user_msg_id: Option<String>,
     assistant_msg_id: String,
     allow_read_followup: bool,
+    allow_account_switch: bool,
   ) {
     let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
     {
@@ -4020,6 +4045,7 @@ impl SessionManager {
           } else if key.provider_id.is_muse() {
             let prompt_to_send = context_prompt.as_deref().unwrap_or(&content);
             let (auto_sw_enabled, max_switches) = mgr.muse_video_switch_config().await;
+            let auto_sw_enabled = allow_account_switch && auto_sw_enabled;
             let mut tried_uuids: HashSet<String> = HashSet::from([key.uuid.clone()]);
             let mut switch_count = 0u8;
             if auto_sw_enabled && crate::protocol_muse::is_likely_muse_video_prompt(&content) {
@@ -4033,20 +4059,7 @@ impl SessionManager {
                     .read_protocol_cookie_header_for_key(&app_handle, &next_key)
                     .await
                     .unwrap_or_default();
-                  if !next_cookie.trim().is_empty() {
-                    let next_proxy = {
-                      let locked = mgr.inner.lock().await;
-                      locked
-                        .store
-                        .accounts
-                        .iter()
-                        .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
-                        .and_then(|a| {
-                          SessionManager::resolve_account_effective_proxy(&locked.store, a)
-                            .ok()
-                            .flatten()
-                        })
-                    };
+                  if let Some(next_proxy) = mgr.available_video_proxy(&next_key, &next_cookie).await {
                     switch_count = switch_count.saturating_add(1);
                     let _ = prog_tx.send(format!(
                       "当前账号{reason}，按实时额度自动切换至 {next_alias} 发送..."
@@ -4131,18 +4144,9 @@ impl SessionManager {
                 .read_protocol_cookie_header_for_key(&app_handle, &next_key)
                 .await
                 .unwrap_or_default();
-              if next_cookie.trim().is_empty() {
+              let Some(next_proxy) = mgr.available_video_proxy(&next_key, &next_cookie).await else {
                 muse_res = resolved_muse;
                 continue;
-              }
-              let next_proxy = {
-                let locked = mgr.inner.lock().await;
-                locked
-                  .store
-                  .accounts
-                  .iter()
-                  .find(|a| a.provider_id == next_key.provider_id && a.uuid == next_key.uuid)
-                  .and_then(|a| SessionManager::resolve_account_effective_proxy(&locked.store, a).ok().flatten())
               };
               switch_count = switch_count.saturating_add(1);
               let switch_msg = match limit_kind {
@@ -5054,6 +5058,7 @@ impl SessionManager {
         Some(retry_user_id),
         msg_id.to_string(),
         true,
+        false,
       );
     }
     Ok(snap)

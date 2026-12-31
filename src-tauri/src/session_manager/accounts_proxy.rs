@@ -17,6 +17,10 @@ impl SessionManager {
     raw_provider: &str,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    #[cfg(desktop)]
+    if !provider_id.is_muse() {
+      return Err("当前桌面版仅支持 Muse。".to_string());
+    }
     let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
 
     #[cfg(desktop)]
@@ -192,6 +196,10 @@ impl SessionManager {
     switch_and_sync: bool,
   ) -> Result<(Option<ManagerSnapshot>, AccountKey, String, bool), String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| "无效的服务标识".to_string())?;
+    #[cfg(desktop)]
+    if !provider_id.is_muse() {
+      return Err("当前桌面版仅支持添加 Muse 账号。".to_string());
+    }
     let spec = resolve_provider(&provider_id)
       .ok_or_else(|| "未找到对应的服务配置".to_string())?;
     if !spec.info.enabled {
@@ -250,7 +258,6 @@ impl SessionManager {
       && proxy_skip_system_proxy.unwrap_or(false);
     let timezone = platform::parse_account_timezone(raw_timezone.unwrap_or_default())?;
     let group_name = raw_group_name.and_then(crate::storage::normalize_account_group_name);
-    let mut proxy_raw = proxy_url.clone().unwrap_or_default();
 
     let cookie_raw_opt = raw_cookies
       .map(|s| s.trim())
@@ -346,11 +353,6 @@ impl SessionManager {
         video_completed_timestamps_ms: Vec::new(),
         video_observed_daily_cap: None,
       };
-      if new_record.proxy_pool_id.is_some() {
-        if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
-          proxy_raw = eff.to_string();
-        }
-      }
       locked.store.accounts.push(new_record);
       if let Err(err) = locked.persist_metadata() {
         locked.store.accounts.pop();
@@ -365,33 +367,15 @@ impl SessionManager {
     let needs_singbox_sync = effective_via_relay || clean_pool_id.is_some();
     if needs_singbox_sync {
       let _ = self.sync_singbox_runtime(app).await;
-      if clean_pool_id.is_some() {
-        let locked = self.inner.lock().await;
-        if let Some(acc) = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == created_key.provider_id && a.uuid == created_key.uuid)
-        {
-          if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, acc) {
-            proxy_raw = eff.to_string();
-          }
-        }
-      }
     }
 
     if let (Some(specs), Some(url)) = (parsed_cookie_specs.as_ref(), url_opt.as_ref()) {
-      let write_res = self
-        .write_imported_cookies_to_store(
-          app,
-          &created_key,
-          url,
-          &proxy_raw,
-          &profile_dir,
-          specs,
-          &cookie_hosts,
-        )
-        .await;
+      let write_res = async {
+        let proxy_raw = self.cookie_import_proxy(&created_key).await?;
+        self.write_imported_cookies_to_store(
+          app, &created_key, url, &proxy_raw, &profile_dir, specs, &cookie_hosts,
+        ).await
+      }.await;
       let win_cold_summary = match write_res {
         Ok(summary) => summary,
         Err(err) => {
@@ -1406,6 +1390,36 @@ impl SessionManager {
     Ok(result)
   }
 
+  /// A historical NeedsAuth reply must not prevent fixing a broken network.
+  /// Check only unfinished work or a live login window on this account.
+  #[cfg(desktop)]
+  fn ensure_route_change_idle(&self, locked: &InnerState, account: &AccountRecord) -> Result<(), String> {
+    if !account.provider_id.is_muse() { return Ok(()); }
+    let key = AccountKey { provider_id: account.provider_id.clone(), uuid: account.uuid.clone() };
+    let unfinished = |m: &GroupChatMessage| matches!(m.status, GroupReplyStatus::Queued
+      | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      | GroupReplyStatus::Reconciling | GroupReplyStatus::WaitingApproval);
+    let busy = locked.in_flight_group_members.keys().any(|k| base_account_key(k) == key)
+      || locked.warm_pool.get(&key).is_some_and(|entry| {
+        entry.popup_label.is_some()
+          || entry.pending_downloads.lock().map_or(true, |pending| !pending.is_empty())
+      })
+      || self.direct_inflight_cancels.lock()
+        .map_err(|_| "无法确认账号任务状态，请稍后再试。".to_string())?
+        .keys().any(|(p, id, _)| p == &key.provider_id && id == &key.uuid)
+      || locked.store.cue_direct_chats.iter().any(|chat| {
+        chat.account_uuid == key.uuid && chat.provider_id.as_ref() == Some(&key.provider_id)
+          && chat.messages.iter().rev().any(unfinished)
+      })
+      || locked.store.group_chats.iter().any(|group| group.messages.iter().rev().any(|m|
+        unfinished(m) && m.sender.as_ref().is_some_and(|sender| base_account_key(sender) == key)
+      ));
+    if busy {
+      return Err(format!("「{}」仍有任务或授权进行中，请完成或停止后再修改网络。", account.alias));
+    }
+    Ok(())
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn update_account_settings(
     self: &Arc<Self>,
@@ -1532,6 +1546,10 @@ impl SessionManager {
       || updated.proxy_pool_id != locked.store.accounts[index].proxy_pool_id
       || updated.proxy_pool_node_id != locked.store.accounts[index].proxy_pool_node_id;
     let timezone_changed = updated.timezone != locked.store.accounts[index].timezone;
+    #[cfg(desktop)]
+    if proxy_changed || timezone_changed {
+      self.ensure_route_change_idle(&locked, &locked.store.accounts[index])?;
+    }
     if (proxy_changed || timezone_changed) && !locked.conflicts.is_empty() {
       return Err("请先处理 UUID 归属冲突后再修改代理或时区".to_string());
     }
@@ -1548,6 +1566,17 @@ impl SessionManager {
     if let Err(err) = locked.persist_metadata() {
       locked.store.accounts[index] = previous;
       return Err(err);
+    }
+    if proxy_changed && previous.provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&previous.uuid);
+      if let Ok(Some(url)) = Self::resolve_account_effective_proxy(&locked.store, &previous) {
+        crate::protocol_client::evict_protocol_http_client(Some(&url));
+      }
+      if let Some(old_pool) = previous.proxy_pool_id.as_deref() {
+        crate::proxy_bridge::update_account_pool_route_if_present(
+          &previous.uuid, old_pool, Vec::new(), None, false,
+        );
+      }
     }
     if locked.store.accounts[index].proxy_pool_id.is_some() {
       crate::proxy_bridge::set_account_pool_skip_system_proxy(
@@ -1702,6 +1731,16 @@ impl SessionManager {
         .cloned();
       let prev_enable_ipv6 = locked.store.settings.relay_proxy.enable_ipv6;
       let ipv6_changed = enable_ipv6.is_some_and(|v| v != prev_enable_ipv6);
+      #[cfg(desktop)]
+      for acc in &locked.store.accounts {
+        let relay_pool = locked.store.settings.relay_proxy.pool_id.as_deref() == Some(resolved_id.as_str());
+        if acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str())
+          || target_set.contains(&(acc.provider_id.clone(), acc.uuid.clone()))
+          || ((ipv6_changed || relay_pool) && acc.proxy_via_relay)
+        {
+          self.ensure_route_change_idle(&locked, acc)?;
+        }
+      }
       if let Some(v) = enable_ipv6 {
         locked.store.settings.relay_proxy.enable_ipv6 = v;
       }
@@ -1760,6 +1799,11 @@ impl SessionManager {
           .any(|n| n.enabled && n.id == node_id)
       };
       for acc in &mut locked.store.accounts {
+        // The desktop account picker omits archived providers; preserve their bindings.
+        #[cfg(desktop)]
+        if !acc.provider_id.is_muse() {
+          continue;
+        }
         let key_tuple = (acc.provider_id.clone(), acc.uuid.clone());
         let should_bind = target_set.contains(&key_tuple);
         let was_bound = acc.proxy_pool_id.as_deref() == Some(resolved_id.as_str());
@@ -1786,10 +1830,8 @@ impl SessionManager {
           }
           if let Some(ref map) = explicit_assignments {
             if let Some(desired_raw) = map.get(&key_tuple) {
-              let desired = desired_raw
-                .as_deref()
-                .filter(|nid| node_exists_in_pool(nid))
-                .map(ToString::to_string);
+              // Keep a missing node's exact ID. Only an explicit unpin enables automatic routing.
+              let desired = desired_raw.clone();
               if acc.proxy_pool_node_id != desired {
                 acc.proxy_pool_node_id = desired;
                 changed = true;
@@ -1799,9 +1841,11 @@ impl SessionManager {
           }
           if let Some(ref pinned_id) = acc.proxy_pool_node_id {
             if !node_exists_in_pool(pinned_id) {
-              acc.proxy_pool_node_id = None;
+              // Stop an old route as soon as its node disappears, before sidecar sync.
+              crate::proxy_bridge::update_account_pool_route_if_present(
+                &acc.uuid, &resolved_id, Vec::new(), None, false,
+              );
               changed = true;
-              modified_fields = true;
             }
           }
           if !changed && prev_dynamic_rotating.is_some_and(|prev| prev != dynamic_rotating) {
@@ -1845,7 +1889,7 @@ impl SessionManager {
               .iter()
               .any(|k| k.provider_id == a.provider_id && k.uuid == a.uuid)
         })
-        .map(|a| Self::resolve_account_effective_proxy(&locked.store, a).ok().flatten())
+        .filter_map(|a| Self::resolve_account_effective_proxy(&locked.store, a).ok())
         .collect();
       for u in &evict_urls {
         crate::protocol_client::evict_protocol_http_client(u.as_ref());
@@ -1933,9 +1977,9 @@ impl SessionManager {
       .position(|a| a.provider_id == provider_id && a.uuid == uuid)
       .ok_or_else(|| "未找到匹配的账号记录".to_string())?;
 
-    let old_effective = Self::resolve_account_effective_proxy(&locked.store, &locked.store.accounts[index])
-      .ok()
-      .flatten();
+    #[cfg(desktop)]
+    self.ensure_route_change_idle(&locked, &locked.store.accounts[index])?;
+    let old_effective = Self::resolve_account_effective_proxy(&locked.store, &locked.store.accounts[index])?;
     locked.store.accounts[index].proxy_session_nonce = Some(next_nonce);
     let alias = locked.store.accounts[index].alias.clone();
 
@@ -1951,7 +1995,7 @@ impl SessionManager {
       crate::protocol_client::evict_protocol_http_client(Some(&new_eff));
     }
 
-    let notice_text = format!("已为「{alias}」刷新代理会话 IP");
+    let notice_text = format!("已更新「{alias}」的代理会话，实际出口尚未检测");
     let key = AccountKey {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
@@ -1990,6 +2034,19 @@ impl SessionManager {
     Ok(Self::snapshot_from_locked(&locked))
   }
 
+  /// Outer None means this candidate must be skipped. Only Some(None) permits
+  /// requests without an account proxy.
+  pub(super) async fn available_video_proxy(&self, key: &AccountKey, cookie: &str) -> Option<Option<Url>> {
+    if cookie.trim().is_empty() {
+      return None;
+    }
+    let locked = self.inner.lock().await;
+    let account = locked.store.accounts.iter().find(|a|
+      a.provider_id == key.provider_id && a.uuid == key.uuid && a.auth_state == AuthState::Authenticated
+    )?;
+    Self::resolve_account_effective_proxy(&locked.store, account).ok()
+  }
+
   pub async fn delete_proxy_pool(
     &self,
     app: &AppHandle,
@@ -1997,6 +2054,17 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let snap = {
       let mut locked = self.inner.lock().await;
+      let bound_count = locked.store.accounts.iter()
+        .filter(|a| a.proxy_pool_id.as_deref() == Some(pool_id))
+        .count();
+      if bound_count > 0 {
+        return Err(format!("仍有 {bound_count} 个账号绑定该代理池，请先为这些账号重新选择网络。"));
+      }
+      if locked.store.settings.relay_proxy.enabled
+        && locked.store.settings.relay_proxy.pool_id.as_deref() == Some(pool_id)
+      {
+        return Err("中转代理仍在使用该代理池，请先更换中转设置。".to_string());
+      }
       locked.store.proxy_pools.retain(|p| p.id != pool_id);
       if locked.store.settings.relay_proxy.pool_id.as_deref() == Some(pool_id) {
         locked.store.settings.relay_proxy.pool_id = None;
@@ -2012,28 +2080,8 @@ impl SessionManager {
           locked.store.settings.relay_proxy.enabled = false;
         }
       }
-      let mut affected_keys = Vec::new();
-      for acc in &mut locked.store.accounts {
-        if acc.proxy_pool_id.as_deref() == Some(pool_id) {
-          acc.proxy_pool_id = None;
-          acc.proxy_pool_node_id = None;
-          affected_keys.push(AccountKey {
-            provider_id: acc.provider_id.clone(),
-            uuid: acc.uuid.clone(),
-          });
-        }
-      }
       locked.persist_metadata()?;
       self.mark_store_dirty();
-      #[cfg(desktop)]
-      for key in affected_keys {
-        locked.prewarm_failed.remove(&key);
-        if let Some(entry) = locked.warm_pool.remove(&key) {
-          Self::close_warm_entry(app, entry);
-        }
-      }
-      #[cfg(not(desktop))]
-      let _ = app;
       Self::snapshot_from_locked(&locked)
     };
 
@@ -2097,6 +2145,10 @@ impl SessionManager {
         return Err("所选前置线路节点无效或当前代理池暂无可用节点".to_string());
       }
       let prev = locked.store.settings.relay_proxy.clone();
+      #[cfg(desktop)]
+      for account in locked.store.accounts.iter().filter(|a| a.proxy_via_relay) {
+        self.ensure_route_change_idle(&locked, account)?;
+      }
       locked.store.settings.relay_proxy = next_cfg;
       if let Err(err) = locked.persist_metadata() {
         locked.store.settings.relay_proxy = prev;
@@ -2940,9 +2992,7 @@ impl SessionManager {
           .iter()
           .find(|account| account.provider_id == key.provider_id && account.uuid == key.uuid)
           .ok_or_else(|| "未找到可用的账号".to_string())?;
-        Self::resolve_account_effective_proxy(&locked.store, account)
-          .ok()
-          .flatten()
+        Self::resolve_account_effective_proxy(&locked.store, account)?
       };
       (p_dir, existing_wv, proxy_opt)
     };
@@ -2993,9 +3043,7 @@ impl SessionManager {
       .on_navigation(|url| url.as_str() == "about:blank")
       .focused(false);
       if let Some(ref upstream) = proxy {
-        if let Ok(local_http) = crate::proxy_bridge::resolve_local_http_proxy(upstream) {
-          builder = builder.proxy_url(local_http);
-        }
+        builder = builder.proxy_url(crate::proxy_bridge::resolve_local_http_proxy(upstream)?);
       }
       window
         .add_child(builder, position, size)
@@ -3300,9 +3348,7 @@ impl SessionManager {
             let mut b = build();
             #[cfg(target_os = "linux")]
             if let Some(ref upstream) = proxy {
-              if let Ok(local_http) = crate::proxy_bridge::resolve_local_http_proxy(upstream) {
-                b = b.proxy_url(local_http);
-              }
+              b = b.proxy_url(crate::proxy_bridge::resolve_local_http_proxy(upstream)?);
             }
             #[cfg(not(target_os = "linux"))]
             let _ = &proxy;
@@ -3432,6 +3478,15 @@ impl SessionManager {
     }
   }
 
+  pub(super) async fn cookie_import_proxy(&self, key: &AccountKey) -> Result<String, String> {
+    let locked = self.inner.lock().await;
+    let acc = locked.store.accounts.iter()
+      .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      .ok_or_else(|| "账号已不存在".to_string())?;
+    Ok(Self::resolve_account_effective_proxy(&locked.store, acc)?
+      .map(|url| url.to_string()).unwrap_or_default())
+  }
+
   pub async fn persist_account_cookies_quiet(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3459,10 +3514,10 @@ impl SessionManager {
         .host_str()
         .ok_or_else(|| "服务入口域名无效".to_string())?
         .to_string();
-      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)
-        .ok()
-        .flatten()
-        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
+      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)?
+        .as_ref()
+        .map(crate::proxy_bridge::resolve_local_http_proxy)
+        .transpose()?
         .map(|u| u.to_string())
         .unwrap_or_default();
       (
@@ -3493,6 +3548,9 @@ impl SessionManager {
       )
       .await?;
     self.invalidate_windows_protocol_cookie_cache(&base_account_key(key));
+    if key.provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&key.uuid);
+    }
     if key.provider_id.is_plugin() {
       let dir = self.app_data_dir().await;
       crate::extensions::invalidate_plugin_session_tokens(&dir, &key.provider_id, &key.uuid);
@@ -3523,10 +3581,10 @@ impl SessionManager {
       let spec = resolve_provider(&key.provider_id)
         .ok_or_else(|| "未找到对应的服务配置".to_string())?;
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
-      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)
-        .ok()
-        .flatten()
-        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
+      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)?
+        .as_ref()
+        .map(crate::proxy_bridge::resolve_local_http_proxy)
+        .transpose()?
         .map(|u| u.to_string())
         .unwrap_or_default();
       (
@@ -3610,10 +3668,10 @@ impl SessionManager {
         .host_str()
         .ok_or_else(|| "服务入口域名无效".to_string())?
         .to_string();
-      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)
-        .ok()
-        .flatten()
-        .and_then(|u| crate::proxy_bridge::resolve_local_http_proxy(&u).ok().or(Some(u)))
+      let effective_proxy_raw = Self::resolve_account_effective_proxy(&locked.store, account)?
+        .as_ref()
+        .map(crate::proxy_bridge::resolve_local_http_proxy)
+        .transpose()?
         .map(|u| u.to_string())
         .unwrap_or_default();
       (
@@ -3919,6 +3977,9 @@ impl SessionManager {
 
     for key in &normalized_keys {
       self.invalidate_sync_cookie_cache(key);
+      if key.provider_id.is_muse() {
+        crate::protocol_muse::invalidate_account_caches(&key.uuid);
+      }
       if key.provider_id.is_cue() {
         self.stop_cue_realtime_listener(&key.uuid);
         self.clear_pending_cue_login(&key.uuid);
@@ -4097,6 +4158,9 @@ impl SessionManager {
       uuid: uuid.clone(),
     };
     self.invalidate_sync_cookie_cache(&key);
+    if provider_id.is_muse() {
+      crate::protocol_muse::invalidate_account_caches(&uuid);
+    }
     if provider_id.is_cue() {
       self.stop_cue_realtime_listener(&uuid);
       self.clear_pending_cue_login(&uuid);

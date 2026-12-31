@@ -21118,3 +21118,18 @@ html[data-theme="dark"] .pool-warn-hint {
   color: #93c5fd;
   background: rgba(59, 130, 246, 0.2);
 }
+
+.muse-warm-panel { display: grid; gap: 10px; min-width: 0; }
+.muse-warm-panel .muse-warm-flags { display: flex; flex-wrap: wrap; gap: 8px 16px; align-items: center; }
+.muse-warm-flags label { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.muse-warm-flags .mini-btn { margin-inline-start: auto; }
+.muse-warm-panel #muse-idle-floor { max-width: 78px; }
+.muse-warm-list { max-height: 350px; overflow: auto; overscroll-behavior: contain; }
+.muse-warm-item {
+  padding: 12px 10px;
+  border-top: 1px solid color-mix(in srgb, currentColor 14%, transparent);
+  overflow-wrap: anywhere;
+}
+.muse-warm-item .muse-warm-flags { margin-block: 9px; }
+.muse-warm-item summary { font-size: 12px; cursor: pointer; }
+.muse-warm-item summary:focus-visible { outline: 2px solid currentColor; }

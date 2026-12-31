@@ -61,6 +61,8 @@ if (typeof window !== "undefined") {
   });
 }
 import "./styles.css";
+import type { MuseWarmSettings, MusePrivacySettings } from "./types";
+import { warmDraft, codexMcpToml, warmRows } from "./museDesktop";
 import { getAgentPluginsBridge } from "./extensions/plugin_bridge";
 const pluginsBridge = getAgentPluginsBridge();
 import {
@@ -560,7 +562,7 @@ function computeSameIpRiskMap(snapshot: ManagerSnapshot): Map<string, SameIpRisk
         level,
         groupKind: g.kind,
         peers,
-        tooltip: t("{0}（共 {1} 号）：{2}，建议分流降低关联风险", kindText, count, peerText),
+        tooltip: t("{0}（共 {1} 号）：{2}。按配置分组，实际出口需单独检测。", kindText, count, peerText),
       });
     }
   }
@@ -824,6 +826,8 @@ type ModalMode =
       autoApprove: boolean;
       isolateSameProxyKeepAlive: boolean;
       sharedIpWarningEnabled: boolean;
+      museWarm: MuseWarmSettings;
+      musePrivacy: MusePrivacySettings;
       maxWarmDesktopViews: number;
       idleReclaimMins: number;
       silentSyncIntervalMins: number;
@@ -3128,6 +3132,18 @@ function isSnapshotNewerOrEqual(nextSnap: ManagerSnapshot): boolean {
 function acceptSnapshot(nextSnap: ManagerSnapshot): boolean {
   if (!isSnapshotNewerOrEqual(nextSnap)) {
     return false;
+  }
+  if (snapshot && accountIpPurityMap.size) {
+    const prior = new Map(snapshot.accounts.map(a => [a.uuid, a]));
+    const current = new Map(nextSnap.accounts.map(a => [a.uuid, a]));
+    for (const [uuid, a] of prior) {
+      const b = current.get(uuid);
+      if (!b || b.proxyUrl !== a.proxyUrl || b.proxyPoolId !== a.proxyPoolId ||
+          b.proxyPoolNodeId !== a.proxyPoolNodeId || b.proxyViaRelay !== a.proxyViaRelay ||
+          (a.proxyPoolId && JSON.stringify(snapshot.proxyPools) !== JSON.stringify(nextSnap.proxyPools))) {
+        accountIpPurityMap.delete(a.providerId + "::" + uuid);
+      }
+    }
   }
   snapshot = nextSnap;
   return true;
@@ -7872,7 +7888,7 @@ const ACCOUNT_GROUP_ALL = "__all__";
 const ACCOUNT_GROUP_UNGROUPED = "__ungrouped__";
 let selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
 
-const accountIpPurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; error?: string }>();
+const accountIpPurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; checkedAt?: number; error?: string }>();
 const poolNodePurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; error?: string }>();
 
 function formatPoolPurityBadgeText(report: IpPurityReport): string {
@@ -8531,7 +8547,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <span>${tHtml(
             bannerSystemRisk
               ? "检测到 {0} 个账号共用系统网络，建议分配独立节点"
-              : "检测到 {0} 个账号共用同一 IP，建议分流",
+              : "{0} 个账号共用代理配置，实际出口需单独检测",
             highestBannerCount
           )}</span>
           <span class="ip-risk-banner-act">${tHtml("去分流")}</span>
@@ -9579,7 +9595,8 @@ function renderDesktopDetailDrawer(
                 ? t("重新检测")
                 : t("检测 IP 纯净度");
             const cardHtml = pEntry?.report
-              ? renderIpPurityCardHtml(pEntry.report, getLanguage() === "en", { compact: true })
+              ? renderIpPurityCardHtml(pEntry.report, getLanguage() === "en", { compact: true }) +
+                  `<div class="modal-hint">${pEntry.checkedAt ? "上次手动检测 " + escapeHtml(new Date(pEntry.checkedAt).toLocaleString()) : "代理测试结果"}，仅代表检测时的出口</div>`
               : pEntry?.error
                 ? `<div class="drawer-purity-err">${escapeHtml(pEntry.error)}</div>`
                 : "";
@@ -12231,6 +12248,48 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+function renderMuseWarmPanel(state: ManagerSnapshot, prefs: MuseWarmSettings, privacy: MusePrivacySettings, saving: boolean): string {
+  const rows = warmRows(state, prefs);
+  const disabled = saving ? "disabled" : "";
+  const flags = [
+    ["startup", "启动时预热"], ["hover", "悬停预热"],
+    ["refill", "自动补位"], ["keepOnSwitch", "切换后保留网页"]
+  ] as const;
+  const pending = state.pendingCleanup.filter(k => k.providerId === "muse").length;
+  return `<section class="setting-field muse-warm-panel" aria-label="Muse 预热池">
+    <div class="setting-field-head"><strong>Muse 预热池</strong>
+      <span class="modal-hint">驻留 ${state.museWarmViews?.length ?? 0} 页${pending ? "　待清理 " + pending + " 个账号目录" : ""}</span>
+    </div>
+    <div class="muse-warm-flags">${flags.map(([key, label]) =>
+      `<label><input type="checkbox" class="setting-checkbox" data-muse-flag="${key}" ${prefs[key] ? "checked" : ""} ${disabled}> ${label}</label>`).join("")}
+    </div>
+    <label class="setting-row">空闲回收后保留的网页数
+      <input class="modal-input" id="muse-idle-floor" type="number" min="0" max="24" value="${prefs.idleFloor}" ${disabled}>
+    </label>
+    <div class="modal-hint">保留下限为 0 时可以回收全部空闲页。固定与暂停检查在保存后生效。预热和释放立即执行，释放网页保留登录资料。</div>
+    <div class="muse-warm-list">${rows.map(r => {
+      const id = escapeHtml(r.uuid);
+      return `<div class="muse-warm-item">
+        <div class="setting-field-head"><strong>${escapeHtml(localizeAccountAlias(r.alias))}</strong>
+        <span class="modal-hint">${r.mode}　${r.label}</span></div>
+        <div class="modal-hint">资料 ${id.slice(0, 8)}　${escapeHtml(r.network)}${r.last ? "　上次使用 " + escapeHtml(r.last) : ""}</div>
+        <div class="muse-warm-flags">
+          <label><input class="setting-checkbox" type="checkbox" data-muse-list="pinned" value="${id}" ${r.pin ? "checked" : ""} ${disabled}> 固定网页</label>
+          <label><input class="setting-checkbox" type="checkbox" data-muse-list="paused" value="${id}" ${r.paused ? "checked" : ""} ${disabled}> 暂停后台检查</label>
+          <button class="mini-btn" type="button" data-muse-action="${r.action}" data-muse-uuid="${id}" ${r.disabled || saving ? "disabled" : ""}>${r.action === "release" ? "释放网页" : "手动预热"}</button>
+        </div>
+        ${state.platform === "windows" ? `<details><summary>网站隐私 · ${privacy.strict.includes(r.uuid) ? "严格" : "平衡"}</summary>
+          <div class="muse-warm-flags">${([["strict", "严格跟踪防护"], ["askLocation", "允许网站请求定位"], ["blockCapture", "阻止相机、麦克风、通知和读取剪贴板"]] as const)
+            .map(([key, label]) => `<label><input class="setting-checkbox" type="checkbox" data-muse-privacy="${key}" value="${id}" ${privacy[key].includes(r.uuid) ? "checked" : ""} ${disabled}> ${label}</label>`).join("")}
+          </div>
+          <div class="modal-hint">保存后释放并重新打开网页。定位默认拒绝，其余权限由 WebView2 按网站管理。严格模式可能影响授权或媒体加载。</div>
+        </details>` : ""}
+      </div>`;
+    }).join("") || '<div class="modal-hint">添加 Muse 账号后可在这里管理网页。</div>'}</div>
+    <div class="modal-hint">轻量聊天通常无需预热。暂停后台检查不会停止用户提交的任务、网站自身活动或同步。</div>
+  </section>`;
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (pluginsBridge?.isPluginsModalOpen()) {
@@ -13821,19 +13880,19 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       </label>
       <div class="modal-hint">${tHtml("开启后，所有单聊与群聊成员可自动新建/追加/读取笔记；改写或删除整篇笔记前仍需你点击确认。")}</div>
       <label class="setting-row" for="modal-shared-ip-warning-checkbox">
-        <span class="setting-label">${tHtml("同 IP 多号风险告警")}</span>
+        <span class="setting-label">${tHtml("共享网络配置提示")}</span>
         <input id="modal-shared-ip-warning-checkbox" class="setting-checkbox" type="checkbox" ${modal.sharedIpWarningEnabled ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
-      <div class="modal-hint">${tHtml("开启后，当同一平台有 4 个及以上账号共用同一出口 IP（4–6 轻度 / 7–9 中度 / 10+ 高度）时，在账号列表显示告警提示；关闭后隐藏告警。")}</div>
+      <div class="modal-hint">${tHtml("4 个及以上账号共用系统网络或相同静态代理配置时显示提示。请在账号详情手动检测出口 IP。")}</div>
       ${!isMobile ? `
       <label class="setting-row" for="modal-isolate-proxy-checkbox">
-        <span class="setting-label">${tHtml("同代理仅保活当前账号（防多号同 IP 限流）")}</span>
+        <span class="setting-label">${tHtml("限制同代理网页同时驻留")}</span>
         <input id="modal-isolate-proxy-checkbox" class="setting-checkbox" type="checkbox" ${modal.isolateSameProxyKeepAlive ? "checked" : ""} ${saving ? "disabled" : ""} />
       </label>
-      <div class="modal-hint">${tHtml("开启后，未配独立代理或共用同一代理的同平台账号仅保持当前活跃窗口，切号自动释放旧窗口；关闭则恢复全部后台预热保活。")}</div>
+      <div class="modal-hint">${tHtml("开启后，自动预热会避开已有网页使用的代理。冲突时请先完成任务或释放旧页。")}</div>
       <div class="setting-field">
         <div class="setting-field-head">
-          <label class="modal-desc" for="modal-max-warm-input">${tHtml("后台保活窗口上限")}</label>
+          <label class="modal-desc" for="modal-max-warm-input">${tHtml("网页驻留上限（含前台）")}</label>
         </div>
         <input id="modal-max-warm-input" class="modal-input" type="number" min="2" max="24" step="1" value="${escapeHtml(String(modal.maxWarmDesktopViews))}" ${saving ? "disabled" : ""} />
         <div class="preset-chips">
@@ -13844,7 +13903,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             )
             .join("")}
         </div>
-        <div class="modal-hint">${tHtml("同时保留在后台的网页实例数（2–24）。常用账号多可调大至 16–24；调大将增加内存占用。")}</div>
+        <div class="modal-hint">${tHtml("包括前台在内共 2–24 个网页。增加驻留页数会占用更多内存。")}</div>
       </div>
       <div class="setting-field">
         <div class="setting-field-head">
@@ -13859,21 +13918,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             )
             .join("")}
         </div>
-        <div class="modal-hint">${tHtml("超过此时长未使用的后台网页将自动释放（最低保留一半热槽位，切入群聊不再清空）；设为 0 表示不自动回收。")}</div>
+        <div class="modal-hint">${tHtml("超过此时长后回收空闲网页。设为 0 分钟可关闭定时回收。")}</div>
       </div>
+      ${renderMuseWarmPanel(state, modal.museWarm, modal.musePrivacy, saving)}
       ${
         mhAccounts.length > 0
           ? `
         <div class="setting-field">
           <div class="setting-field-head">
-            <span class="modal-desc">${tHtml("Muse / Hark 原生轻量模式")}</span>
+            <span class="modal-desc">${tHtml("Muse 轻量聊天")}</span>
             <span class="modal-hint">${tHtml("{0} 个网页端 · {1} 个轻量", mhWebCount, mhLightweightCount)}</span>
           </div>
           <div class="preset-chips">
             <button id="modal-batch-lightweight-on-btn" class="btn mini-test-btn" type="button" ${saving || mhWebCount === 0 ? "disabled" : ""}>${tHtml("一键全部切轻量")}</button>
             <button id="modal-batch-lightweight-off-btn" class="btn mini-test-btn" type="button" ${saving || mhLightweightCount === 0 ? "disabled" : ""}>${tHtml("全部切回网页")}</button>
           </div>
-          <div class="modal-hint">${tHtml("轻量模式不启网页视图、不占保活名额，几十个账号也能秒切并收发消息；遇到风控验证时点「切回网页端」即可。")}</div>
+          <div class="modal-hint">${tHtml("已登录时通常不用常驻网页。需要重新登录或授权时请切回网页端。")}</div>
         </div>
       `
           : ""
@@ -14479,7 +14539,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="mcp-btn-row">
           <button id="mcp-local-save-btn" class="mini-btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("保存本地服务")}</button>
           <button id="mcp-local-regen-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("重置密钥")}</button>
-          <button id="mcp-local-copy-cfg-btn" class="mini-btn" type="button">${tHtml("复制 Claude / Codex 配置")}</button>
+          <button id="mcp-local-copy-cfg-btn" class="mini-btn" type="button">${tHtml("复制 JSON 配置")}</button>
+          <button id="mcp-local-codex" class="mini-btn" type="button">${tHtml("复制 Codex 配置")}</button>
         </div>
         ${localMcpSt?.lastError ? `<div class="mcp-test-err">${escapeHtml(localMcpSt.lastError)}</div>` : ""}
       </div>
@@ -27632,6 +27693,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       autoApprove: Boolean(state.settings.autoApprove),
       isolateSameProxyKeepAlive: Boolean(state.settings.isolateSameProxyKeepAlive),
       sharedIpWarningEnabled: state.settings.sharedIpWarningEnabled ?? true,
+      museWarm: warmDraft(state.settings.museWarm),
+      musePrivacy: structuredClone(state.settings.musePrivacy ?? { strict: [], askLocation: [], blockCapture: [] }),
       maxWarmDesktopViews: Math.max(
         2,
         Math.min(
@@ -30628,7 +30691,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal.kind !== "proxy-pool" || !modal.poolId || modal.saving) return;
       modal.saving = true;
       render();
-      const ok = await callCommand("delete_proxy_pool", { poolId: modal.poolId });
+      const removing = modal.poolId;
+      const bound = snapshot?.accounts.filter(a => a.proxyPoolId === removing) ?? [];
+      if (bound.length) {
+        modal.error = t("请先调整以下账号的代理绑定，再删除代理池") + "　" + bound.map(a => a.alias).join("、");
+        modal.saving = false;
+        render();
+        return;
+      }
+      const ok = await callCommand("delete_proxy_pool", { poolId: removing });
       if (ok) {
         await setModal({ kind: "none" });
       } else if (modal.kind === "proxy-pool") {
@@ -31849,7 +31920,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyPoolId: null,
           proxyPoolNodeId: null,
         });
-        accountIpPurityMap.set(purityKey, { report });
+        accountIpPurityMap.set(purityKey, { report, checkedAt: Date.now() });
       } catch (err) {
         accountIpPurityMap.set(purityKey, { error: t("IP 纯净度检测失败：{0}", String(err)) });
       }
@@ -32116,7 +32187,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       const acc = state.accounts.find((a) => a.providerId === targetPid && a.uuid === uuid);
-      if (!acc || acc.lightweightChat) return;
+      if (!acc || acc.lightweightChat || !state.settings.museWarm?.hover) return;
       const isActive =
         state.activeAccount?.providerId === targetPid && state.activeAccount?.uuid === uuid;
       const isWarm = state.warmAccounts.some(
@@ -32125,7 +32196,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (isActive || isWarm) return;
       hoverPrewarmTimer = window.setTimeout(() => {
         hoverPrewarmTimer = null;
-        void invoke("prewarm_account", { providerId: targetPid, uuid }).catch(() => {});
+        void invoke("prewarm_account", { providerId: targetPid, uuid, action: "hover" }).catch(() => {});
       }, 260);
     });
 
@@ -33202,6 +33273,63 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+  });
+
+  document.querySelectorAll<HTMLInputElement>("[data-muse-flag]").forEach(input => {
+    input.addEventListener("change", () => {
+      if (modal.kind !== "settings") return;
+      const key = input.dataset.museFlag as "startup" | "hover" | "refill" | "keepOnSwitch";
+      modal.museWarm[key] = input.checked;
+    });
+  });
+  document.querySelector<HTMLInputElement>("#muse-idle-floor")?.addEventListener("input", ev => {
+    if (modal.kind !== "settings") return;
+    const field = ev.currentTarget as HTMLInputElement;
+    modal.museWarm.idleFloor = Math.max(0, Math.min(24, Math.trunc(field.valueAsNumber || 0)));
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-muse-privacy]").forEach(input => {
+    input.addEventListener("change", () => {
+      if (modal.kind !== "settings") return;
+      const key = input.dataset.musePrivacy as keyof MusePrivacySettings;
+      const ids = new Set(modal.musePrivacy[key]);
+      if (input.checked) ids.add(input.value);
+      else ids.delete(input.value);
+      modal.musePrivacy[key] = [...ids];
+      if (key === "strict") {
+        const summary = input.closest("details")?.querySelector("summary");
+        if (summary) summary.textContent = input.checked ? "网站隐私 · 严格" : "网站隐私 · 平衡";
+      }
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>("[data-muse-list]").forEach(input => {
+    input.addEventListener("change", () => {
+      if (modal.kind !== "settings") return;
+      const key = input.dataset.museList as "pinned" | "paused";
+      const ids = new Set(modal.museWarm[key]);
+      if (input.checked) ids.add(input.value);
+      else ids.delete(input.value);
+      modal.museWarm[key] = [...ids];
+      rerenderPreservingScroll();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-muse-action]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "settings" || modal.saving || btn.disabled) return;
+      const current = modal;
+      const action = btn.dataset.museAction;
+      btn.disabled = true;
+      try {
+        await invoke("prewarm_account", { providerId: "muse", uuid: btn.dataset.museUuid, action });
+        acceptSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
+        if (modal === current) current.error = undefined;
+        showInlineNotice(action === "release" ? "网页已释放" : "已请求预热");
+      } catch (err) {
+        if (modal === current) current.error = String(err);
+        showInlineNotice(String(err));
+      } finally {
+        if (modal === current) rerenderPreservingScroll();
+      }
+    });
   });
 
   document.querySelector<HTMLInputElement>("#modal-max-warm-input")?.addEventListener("input", (ev) => {
@@ -34416,6 +34544,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#mcp-local-regen-btn")?.addEventListener("click", () => {
     void saveLocalMcp(true);
   });
+  document.querySelector("#mcp-local-codex")?.addEventListener("click", async (ev) => {
+    if (modal.kind !== "settings") return;
+    const status = modal.localMcpStatus;
+    if (!status?.running || Number(modal.localMcpPortDraft) !== status.port) {
+      showInlineNotice(t("请先启动并保存本地 MCP 服务"));
+      return;
+    }
+    await copyTextWithFlash(codexMcpToml(status.port), ev.currentTarget as HTMLButtonElement);
+    showInlineNotice(t("已复制 TOML。请为 Codex 设置环境变量 DIEHAO_MCP_TOKEN，值为本地 MCP 密钥。"));
+  });
+
   document.querySelector("#mcp-local-copy-cfg-btn")?.addEventListener("click", (ev) => {
     if (modal.kind !== "settings") return;
     const st = modal.localMcpStatus;
@@ -35568,6 +35707,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           autoApprove: currentModal.autoApprove,
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
           sharedIpWarningEnabled: currentModal.sharedIpWarningEnabled,
+          museWarm: warmDraft(currentModal.museWarm),
+          musePrivacy: currentModal.musePrivacy,
           maxWarmDesktopViews: currentModal.maxWarmDesktopViews,
           idleReclaimMins: currentModal.idleReclaimMins,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,

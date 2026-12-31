@@ -368,7 +368,25 @@ export interface LocalGatewayPoolTestResult {
   error?: string | null;
 }
 
+export interface MusePrivacySettings {
+  strict: string[];
+  askLocation: string[];
+  blockCapture: string[];
+}
+
+export interface MuseWarmSettings {
+  startup: boolean;
+  hover: boolean;
+  refill: boolean;
+  keepOnSwitch: boolean;
+  idleFloor: number;
+  pinned: string[];
+  paused: string[];
+}
+
 export interface AppSettings {
+  museWarm?: MuseWarmSettings;
+  musePrivacy?: MusePrivacySettings;
   minimizeToTray: boolean;
   preventSleep?: boolean;
   telemetryEnabled?: boolean;
@@ -920,6 +938,7 @@ export interface ManagerSnapshot {
   activeAccount: AccountKey | null;
   switchingAccount: AccountKey | null;
   warmAccounts: AccountKey[];
+  museWarmViews?: Array<{ uuid: string; lastUsedMs: number; suspended: boolean; protected: boolean; ready: boolean }>;
   lastCommitted: AccountKey | null;
   pendingCleanup: AccountKey[];
   conflicts: ConflictItem[];

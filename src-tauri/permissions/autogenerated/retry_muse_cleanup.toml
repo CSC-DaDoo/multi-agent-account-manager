@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-retry-muse-cleanup"
+description = "Enables the retry_muse_cleanup command without any pre-configured scope."
+commands.allow = ["retry_muse_cleanup"]
+
+[[permission]]
+identifier = "deny-retry-muse-cleanup"
+description = "Denies the retry_muse_cleanup command without any pre-configured scope."
+commands.deny = ["retry_muse_cleanup"]

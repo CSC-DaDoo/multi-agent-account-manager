@@ -97,11 +97,54 @@ pub(crate) use direct_chat::ResolvedBrainTarget;
 mod group_chat;
 mod group_execution;
 mod media_cache;
+mod profile_cleanup;
 mod notes_desktop_tools;
 mod webview_lifecycle;
+#[cfg(windows)]
+pub(crate) mod muse_privacy;
+#[cfg(desktop)]
+mod muse_warm;
+#[cfg(desktop)]
+mod muse_route;
+#[cfg(desktop)]
+mod muse_popup;
+#[cfg(desktop)]
+use muse_warm::OpenKind;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[tokio::test]
+async fn muse_approval_queue_rechecks_login_pause_and_route_for_cold_accounts() {
+  let dir = std::env::temp_dir().join(format!("muse-poll-{}", Uuid::new_v4()));
+  std::fs::create_dir_all(&dir).unwrap();
+  let mgr = SessionManager::new(dir.clone());
+  mgr.auto_approve.store(true, Ordering::SeqCst);
+  let mut state = mgr.inner.lock().await;
+  let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+  let mut acc: AccountRecord = serde_json::from_value(serde_json::json!({
+    "providerId": "muse", "uuid": key.uuid, "alias": "test", "createdAtMs": 1
+  })).unwrap();
+  acc.auth_state = AuthState::Authenticated;
+  state.store.accounts.push(acc);
+  let queued = SessionManager::login_version(&state, &key);
+  assert!(mgr.approval_target(&state, &queued).is_some());
+  state.store.settings.muse_warm.paused.push(key.uuid.clone());
+  assert!(mgr.approval_target(&state, &queued).is_none());
+  state.store.settings.muse_warm.paused.clear();
+  SessionManager::retire_muse_login(&mut state, &key);
+  assert!(mgr.approval_target(&state, &queued).is_none());
+  let fresh = SessionManager::login_version(&state, &key);
+  assert!(mgr.approval_target(&state, &fresh).is_some());
+  crate::proxy_bridge::invalidate_account_route(&key.uuid);
+  assert!(mgr.approval_target(&state, &fresh).is_none());
+  mgr.auto_approve.store(false, Ordering::SeqCst);
+  assert!(mgr.approval_target(&state, &SessionManager::login_version(&state, &key)).is_none());
+  drop(state);
+  drop(mgr);
+  let _ = std::fs::remove_dir_all(dir);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -129,6 +172,11 @@ pub struct DesktopWebviewRectSpec {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MuseWarmView {
+  pub instance: u64,
+  pub web_task: Option<&'static str>,
+  pub task: Option<&'static str>,
+  pub can_force: bool,
+  pub reason: Option<&'static str>,
   pub uuid: String,
   pub last_used_ms: u64,
   pub suspended: bool,
@@ -140,6 +188,8 @@ pub struct MuseWarmView {
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
   pub muse_warm_views: Vec<MuseWarmView>,
+  #[cfg(desktop)]
+  pub muse_waiters: Vec<(String, &'static str)>,
   #[serde(default)]
   pub state_version: u64,
   pub platform: &'static str,
@@ -151,6 +201,7 @@ pub struct ManagerSnapshot {
   pub warm_accounts: Vec<AccountKey>,
   pub last_committed: Option<AccountKey>,
   pub pending_cleanup: Vec<AccountKey>,
+  pub cleanup_errors: Vec<(AccountKey, String)>,
   pub conflicts: Vec<ConflictItem>,
   pub notice: Option<String>,
   pub modal_active: bool,
@@ -202,6 +253,17 @@ pub struct ProxyPoolAccountAssignment {
   pub member: AccountKey,
   #[serde(default)]
   pub node_id: Option<String>,
+  #[serde(default)]
+  pub review: Option<ProxyPoolBindingReview>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyPoolBindingReview {
+  pub pool_id: Option<String>,
+  pub node_id: Option<String>,
+  pub release: bool,
+  pub unpin: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -244,11 +306,13 @@ type PendingDesktopDownloads =
 
 #[cfg(desktop)]
 struct WarmDesktopEntry {
+  web_task: Option<&'static str>,
   pending_downloads: PendingDesktopDownloads,
   account_key: AccountKey,
   view_instance_id: u64,
   webview_label: String,
   popup_label: Option<String>,
+  popup_lease: Option<tokio::sync::watch::Sender<()>>,
   paint_ready: bool,
   readiness: tokio::sync::watch::Sender<Result<bool, String>>,
   staged_painted: bool,
@@ -508,7 +572,21 @@ impl InnerState {
   }
 }
 
+// Requests are scoped to a local login generation. Sync timestamps cannot serve
+// as versions by themselves (equal timestamps, logout and restore are all valid).
+#[derive(Clone)]
+pub(super) struct LoginVersion {
+  account: AccountKey,
+  generation: u64,
+  auth_time: Option<u64>,
+  route: crate::proxy_bridge::AccountRouteGuard,
+}
+
 pub(crate) struct InnerState {
+  cleanup_errors: HashMap<AccountKey, String>,
+  // Keep the last generation across deletion/recreation of the same UUID.
+  login_generations: HashMap<AccountKey, u64>,
+  cookie_writers: HashMap<AccountKey, std::sync::Weak<()>>,
   storage: AccountStorage,
   pub(crate) app_data_dir: PathBuf,
   pub(crate) store: AccountsStoreFile,
@@ -518,6 +596,8 @@ pub(crate) struct InnerState {
   last_active_per_provider: HashMap<ProviderId, AccountKey>,
   #[cfg(desktop)]
   warm_pool: HashMap<AccountKey, WarmDesktopEntry>,
+  #[cfg(desktop)]
+  muse_waiters: Vec<std::sync::Weak<muse_warm::Waiter>>,
   #[cfg(desktop)]
   prewarm_failed: HashSet<AccountKey>,
   #[cfg(desktop)]
@@ -1181,6 +1261,7 @@ pub struct PeerDeviceAccountReport {
 }
 
 pub struct SessionManager {
+  cleanup_serial: Mutex<()>,
   current_seq: Arc<AtomicU64>,
   active_view_id: Arc<AtomicU64>,
   #[cfg(desktop)]
@@ -1451,7 +1532,9 @@ impl SessionManager {
       group_stop_versions: std::sync::Mutex::new(HashMap::new()),
       group_stop_notifiers: std::sync::Mutex::new(HashMap::new()),
       in_flight_protocol_muse: std::sync::Mutex::new(HashMap::new()),
+      cleanup_serial: Mutex::new(()),
       inner: Mutex::new(InnerState {
+        cleanup_errors: HashMap::new(),
         storage: loaded.storage,
         app_data_dir,
         store: loaded.store,
@@ -1461,6 +1544,8 @@ impl SessionManager {
         last_active_per_provider: HashMap::new(),
         #[cfg(desktop)]
         warm_pool: HashMap::new(),
+        #[cfg(desktop)]
+        muse_waiters: Vec::new(),
         #[cfg(desktop)]
         prewarm_failed: HashSet::new(),
         #[cfg(desktop)]
@@ -1477,6 +1562,8 @@ impl SessionManager {
         account_cooldown_until_ms: HashMap::new(),
         account_page_errors: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
+        login_generations: HashMap::new(),
+        cookie_writers: HashMap::new(),
         recent_synced_cookie_keys: HashMap::new(),
         cue_browser_waiting_uuid: None,
         hark_browser_waiting_uuid: None,
@@ -1609,7 +1696,8 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
+    let route = crate::proxy_bridge::account_route_guard(&base_key.uuid);
+    let res = route.run(Box::pin(crate::protocol_muse::send_and_stream_reply_with_auto_approve(
       proxy_url,
       cookie_header,
       prompt,
@@ -1618,8 +1706,7 @@ impl SessionManager {
       Some(&muse_auto),
       checkpoint,
       Some(&base_key.uuid),
-    ))
-    .await;
+    ))).await.unwrap_or_else(crate::protocol_client::ProtocolOutcome::FallbackWebView);
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -1653,7 +1740,8 @@ impl SessionManager {
       max_rounds: MAX_PROTOCOL_AUTO_APPROVALS,
       pick_decision: &pick_muse_auto_approve_decision,
     };
-    let res = Box::pin(crate::protocol_muse::send_side_chat_stream_reply(
+    let route = crate::proxy_bridge::account_route_guard(&base_key.uuid);
+    let res = route.run(Box::pin(crate::protocol_muse::send_side_chat_stream_reply(
       &key.uuid,
       title,
       proxy_url,
@@ -1663,8 +1751,7 @@ impl SessionManager {
       progress_tx,
       Some(&muse_auto),
       checkpoint,
-    ))
-    .await;
+    ))).await.unwrap_or_else(crate::protocol_client::ProtocolOutcome::FallbackWebView);
     drop(_in_flight_guard);
     let mut locked = self.inner.lock().await;
     let now = now_ms();
@@ -1771,6 +1858,15 @@ impl SessionManager {
       .recent_muse_activity_ms
       .retain(|_, ts| now.saturating_sub(*ts) <= 300_000);
     res
+  }
+
+  fn approval_target<'a>(&self, state: &'a InnerState, login: &LoginVersion) -> Option<&'a AccountRecord> {
+    let key = &login.account;
+    if !self.auto_approve.load(Ordering::SeqCst) || !key.provider_id.is_muse()
+      || state.store.settings.muse_warm.paused.contains(&key.uuid)
+      || !Self::same_login(state, key, login) { return None; }
+    state.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid
+      && a.auth_state == AuthState::Authenticated)
   }
 
   fn start_webview_auto_approve_watcher(self: &Arc<Self>, app: AppHandle) {
@@ -1887,9 +1983,9 @@ impl SessionManager {
         ) = {
           let locked = mgr.inner.lock().await;
           let mut seen = HashSet::new();
-          let mut out: Vec<(AccountKey, Option<Url>)> = Vec::new();
-          let mut group_ap: Vec<(String, String, String, String)> = Vec::new();
-          let mut direct_ap: Vec<(ProviderId, String, String, String, String)> = Vec::new();
+          let mut out: Vec<(AccountKey, LoginVersion)> = Vec::new();
+          let mut group_ap: Vec<(String, String, String, String, LoginVersion)> = Vec::new();
+          let mut direct_ap: Vec<(ProviderId, String, String, String, String, LoginVersion)> = Vec::new();
           let mut resolving_muse: HashSet<AccountKey> = mgr
             .in_flight_protocol_muse
             .lock()
@@ -1913,9 +2009,8 @@ impl SessionManager {
               if require_webview && acc.lightweight_chat {
                 return;
               }
-              if let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) {
-                out.push((base, proxy));
-              }
+              let login = Self::login_version(&locked, &base);
+              out.push((base, login));
             }
           };
 
@@ -1992,7 +2087,8 @@ impl SessionManager {
               if sender_key.provider_id.is_muse() || sender_key.provider_id.is_hark() {
                 if let Some(decision) = pick_protocol_auto_approve_decision(&sender_key.provider_id, ap) {
                   if can_trigger_msg(&m.id, &ap.approval_id) {
-                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision));
+                    group_ap.push((g.id.clone(), m.id.clone(), ap.approval_id.clone(), decision,
+                      Self::login_version(&locked, sender_key)));
                   }
                 }
               }
@@ -2024,7 +2120,8 @@ impl SessionManager {
               if pid.is_muse() || pid.is_hark() {
                 if let Some(decision) = pick_protocol_auto_approve_decision(&pid, ap) {
                   if can_trigger_msg(&m.id, &ap.approval_id) {
-                    direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), ap.approval_id.clone(), decision));
+                    direct_ap.push((pid.clone(), c.account_uuid.clone(), m.id.clone(), ap.approval_id.clone(), decision,
+                      Self::login_version(&locked, &k)));
                   }
                 }
               }
@@ -2050,9 +2147,10 @@ impl SessionManager {
           if cold_due {
             last_cold_muse_sweep = Some(std::time::Instant::now());
             let now_inst = std::time::Instant::now();
-            let mut eligible_cold: Vec<(AccountKey, Option<Url>)> = Vec::new();
+            let mut eligible_cold: Vec<AccountKey> = Vec::new();
             for acc in &locked.store.accounts {
-              if acc.provider_id.is_muse() && acc.auth_state == AuthState::Authenticated {
+              if acc.provider_id.is_muse() && acc.auth_state == AuthState::Authenticated
+                && !locked.store.settings.muse_warm.paused.contains(&acc.uuid) {
                 let k = AccountKey {
                   provider_id: acc.provider_id.clone(),
                   uuid: acc.uuid.clone(),
@@ -2066,9 +2164,7 @@ impl SessionManager {
                 {
                   continue;
                 }
-                if let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) {
-                  eligible_cold.push((k, proxy));
-                }
+                eligible_cold.push(k);
               }
             }
             const MAX_COLD_SWEEP_BATCH: usize = 6;
@@ -2077,10 +2173,11 @@ impl SessionManager {
               let start = cold_cursor % total_cold;
               let take_n = total_cold.min(MAX_COLD_SWEEP_BATCH);
               for i in 0..take_n {
-                let (k, proxy) = eligible_cold[(start + i) % total_cold].clone();
+                let k = eligible_cold[(start + i) % total_cold].clone();
                 if seen.insert(k.clone()) {
                   cold_targets_set.insert(k.clone());
-                  out.push((k, proxy));
+                  let login = Self::login_version(&locked, &k);
+                  out.push((k, login));
                 }
               }
               cold_cursor = (start + take_n) % total_cold;
@@ -2116,11 +2213,15 @@ impl SessionManager {
           last_target_sig = target_sig;
         }
 
-        for (gid, mid, aid, decision) in pending_group_approvals {
+        for (gid, mid, aid, decision, login) in pending_group_approvals {
           let mgr_g = Arc::clone(&mgr);
           let app_g = app.clone();
           let trig_g = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
+            {
+              let state = mgr_g.inner.lock().await;
+              if mgr_g.approval_target(&state, &login).is_none() { return; }
+            }
             if mgr_g
               .resolve_group_approval(&app_g, gid, mid.clone(), decision, None)
               .await
@@ -2132,11 +2233,15 @@ impl SessionManager {
             }
           });
         }
-        for (pid, uuid, mid, aid, decision) in pending_direct_approvals {
+        for (pid, uuid, mid, aid, decision, login) in pending_direct_approvals {
           let mgr_d = Arc::clone(&mgr);
           let app_d = app.clone();
           let trig_d = Arc::clone(&triggered_waiting);
           tauri::async_runtime::spawn(async move {
+            {
+              let state = mgr_d.inner.lock().await;
+              if mgr_d.approval_target(&state, &login).is_none() { return; }
+            }
             if mgr_d
               .resolve_direct_approval(&app_d, pid.as_str(), &uuid, &mid, &decision)
               .await
@@ -2149,7 +2254,7 @@ impl SessionManager {
           });
         }
 
-        let targets: Vec<(AccountKey, Option<Url>)> = targets
+        let targets: Vec<(AccountKey, LoginVersion)> = targets
           .into_iter()
           .filter(|(k, _)| !resolving_muse_accounts.contains(k))
           .collect();
@@ -2159,10 +2264,10 @@ impl SessionManager {
         }
         let mut any_resolved = false;
         let mut any_has_more = false;
-        let mut active_approval_keys: Vec<AccountKey> = Vec::new();
+        let mut active_approval_keys: Vec<LoginVersion> = Vec::new();
         let sem = Arc::new(tokio::sync::Semaphore::new(10));
         let mut handles = Vec::with_capacity(targets.len());
-        for (key, proxy_url) in targets {
+        for (key, login) in targets {
           let Ok(permit) = sem.clone().acquire_owned().await else {
             break;
           };
@@ -2172,50 +2277,51 @@ impl SessionManager {
           let app_item = app.clone();
           handles.push(tauri::async_runtime::spawn(async move {
             let _permit = permit;
+            // The queue may outlive a login, pause, or route switch. Resolve
+            // only after acquiring our slot, then recheck after cookie I/O.
+            let proxy_url = {
+              let state = mgr_item.inner.lock().await;
+              let account = mgr_item.approval_target(&state, &login)?;
+              Self::resolve_account_effective_proxy(&state.store, account).ok()?
+            };
             let cookie_header = mgr_item
               .read_protocol_cookie_header_no_spawn(&app_item, &key)
               .await
               .unwrap_or_default();
-            if cookie_header.trim().is_empty() {
-              return (
-                key,
-                is_cold,
-                crate::protocol_muse::MusePollApprovalsOutcome::default(),
-                true,
-              );
+            {
+              let state = mgr_item.inner.lock().await;
+              mgr_item.approval_target(&state, &login)?;
             }
-            match tokio::time::timeout(
+            if cookie_header.trim().is_empty() {
+              return Some((login, is_cold, crate::protocol_muse::MusePollApprovalsOutcome::default(), true));
+            }
+            let request = tokio::time::timeout(
               std::time::Duration::from_secs(timeout_secs),
               crate::protocol_muse::poll_and_decide_pending_approvals(
-                proxy_url.as_ref(),
-                &cookie_header,
-                pick_muse_auto_approve_decision,
+                proxy_url.as_ref(), &cookie_header, pick_muse_auto_approve_decision,
               ),
-            )
-            .await
-            {
-              Ok(Ok(outcome)) => (key, is_cold, outcome, false),
-              Ok(Err(_)) => {
-                mgr_item.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
-                (
-                  key,
-                  is_cold,
-                  crate::protocol_muse::MusePollApprovalsOutcome::default(),
-                  true,
-                )
+            );
+            let result = login.route.run(request).await.ok()?;
+            let state = mgr_item.inner.lock().await;
+            mgr_item.approval_target(&state, &login)?;
+            match result {
+              Ok(Ok(outcome)) => Some((login, is_cold, outcome, false)),
+              failed => {
+                if failed.is_ok() {
+                  mgr_item.invalidate_windows_protocol_cookie_cache(&key);
+                }
+                Some((login, is_cold, crate::protocol_muse::MusePollApprovalsOutcome::default(), true))
               }
-              Err(_) => (
-                key,
-                is_cold,
-                crate::protocol_muse::MusePollApprovalsOutcome::default(),
-                true,
-              ),
             }
           }));
         }
         for handle in handles {
-          if let Ok((key, is_cold, outcome, failed)) = handle.await {
-            let base_k = base_account_key(&key);
+          if let Ok(Some((login, is_cold, outcome, failed))) = handle.await {
+            {
+              let state = mgr.inner.lock().await;
+              if mgr.approval_target(&state, &login).is_none() { continue; }
+            }
+            let base_k = login.account.clone();
             if failed {
               if is_cold {
                 let next_fails = cold_backoff
@@ -2245,7 +2351,7 @@ impl SessionManager {
                 if outcome.has_more {
                   any_has_more = true;
                 }
-                active_approval_keys.push(base_k);
+                active_approval_keys.push(login);
               } else if outcome.skipped == 0 {
                 #[cfg(desktop)]
                 if let Some((label, age_ms)) = banner_accounts.get(&base_k) {
@@ -2262,8 +2368,9 @@ impl SessionManager {
         if !active_approval_keys.is_empty() {
           let ts = now_ms();
           let mut locked = mgr.inner.lock().await;
-          for k in active_approval_keys {
-            locked.recent_muse_activity_ms.insert(k, ts);
+          for login in active_approval_keys {
+            if mgr.approval_target(&locked, &login).is_none() { continue; }
+            locked.recent_muse_activity_ms.insert(login.account, ts);
           }
           locked
             .recent_muse_activity_ms
@@ -2480,6 +2587,54 @@ impl SessionManager {
     st.consecutive_failures = 0;
     st.next_retry_at = None;
     st.fatal_passphrase = None;
+  }
+
+  pub(super) fn login_version(locked: &InnerState, key: &AccountKey) -> LoginVersion {
+    let account = base_account_key(key);
+    let auth_time = locked.store.accounts.iter().find(|a|
+      a.provider_id == account.provider_id && a.uuid == account.uuid
+    ).map(|a| a.auth_updated_at_ms);
+    LoginVersion {
+      generation: locked.login_generations.get(&account).copied().unwrap_or_default(),
+      route: crate::proxy_bridge::account_route_guard(&account.uuid),
+      account, auth_time,
+    }
+  }
+
+  pub(super) fn same_login(locked: &InnerState, key: &AccountKey, stamp: &LoginVersion) -> bool {
+    let account = base_account_key(key);
+    stamp.account == account && stamp.route.is_current()
+      && !locked.store.pending_cleanup.contains(&account)
+      && locked.login_generations.get(&account).copied().unwrap_or_default() == stamp.generation
+      && locked.store.accounts.iter().any(|a| a.provider_id == account.provider_id
+        && a.uuid == account.uuid && Some(a.auth_updated_at_ms) == stamp.auth_time)
+  }
+
+  #[cfg(any(windows, target_os = "linux"))]
+  pub(super) async fn lock_current_login(&self, key: &AccountKey, login: &LoginVersion)
+    -> Result<tokio::sync::MutexGuard<'_, InnerState>, String>
+  {
+    let locked = self.inner.lock().await;
+    if key.provider_id.is_muse() && !Self::same_login(&locked, key, login) {
+      return Err("登录或网络配置已改变，已丢弃旧请求结果".to_string());
+    }
+    Ok(locked)
+  }
+
+  // Caller holds inner through invalidation and the associated state change.
+  pub(super) fn retire_muse_login(locked: &mut InnerState, key: &AccountKey) {
+    if !key.provider_id.is_muse() { return; }
+    let account = base_account_key(key);
+    let generation = locked.login_generations.entry(account.clone()).or_default();
+    *generation = generation.wrapping_add(1);
+    crate::protocol_muse::invalidate_account_caches(&account.uuid);
+    Self::clear_translate_thread_cache_for_account(&account.provider_id, &account.uuid);
+    locked.cookie_identity_hints.remove(&account);
+    #[cfg(desktop)]
+    if let Some(entry) = locked.warm_pool.get_mut(&account) {
+      entry.popup_lease = None;
+      entry.captured_identity_hint = None;
+    }
   }
 
   pub(super) fn invalidate_sync_cookie_cache(&self, key: &AccountKey) {
@@ -2941,10 +3096,18 @@ impl SessionManager {
       switching_account: switching_account.filter(in_scope),
       warm_accounts,
       #[cfg(desktop)]
+      muse_waiters: locked.muse_waiters.iter().filter_map(|w| w.upgrade())
+        .map(|w| (w.key.uuid.clone(), w.reason)).collect(),
+      #[cfg(desktop)]
       muse_warm_views: {
         let busy = Self::group_needs_auth_members(locked);
         locked.warm_pool.iter().filter(|(k, _)| k.provider_id.is_muse()).map(|(k, entry)| {
           MuseWarmView {
+            instance: entry.view_instance_id,
+            web_task: entry.web_task,
+            task: Self::warm_task_reason(locked, k, &busy),
+            can_force: Self::can_force_muse_release(locked, k, &busy),
+            reason: Self::warm_reason(locked, k, &busy, true),
             uuid: k.uuid.clone(),
             last_used_ms: entry.last_used_ms,
             suspended: entry.suspended.load(Ordering::SeqCst),
@@ -2957,6 +3120,9 @@ impl SessionManager {
       muse_warm_views: Vec::new(),
       last_committed: locked.store.last_committed.clone().filter(in_scope),
       pending_cleanup: locked.store.pending_cleanup.clone(),
+      cleanup_errors: locked.store.pending_cleanup.iter().filter_map(|k| {
+        locked.cleanup_errors.get(k).map(|reason| (k.clone(), reason.clone()))
+      }).collect(),
       conflicts: locked.conflicts.clone(),
       notice: locked.notice.clone(),
       modal_active: locked.modal_active,
@@ -3036,18 +3202,15 @@ impl SessionManager {
       }
     }
     for n in sb_nodes {
-      #[cfg(mobile)]
       let is_active_sub = pool
         .subscription_nodes
         .iter()
         .any(|node| node.enabled && node.id == n.node_id);
-      #[cfg(mobile)]
       let is_active_manual = n.node_id.starts_with("manual:")
         && pool
           .proxies
           .iter()
           .any(|p| format!("manual:{p}") == n.node_id);
-      #[cfg(mobile)]
       if !is_active_sub && !is_active_manual {
         continue;
       }
@@ -3147,6 +3310,23 @@ impl SessionManager {
   }
 
   pub(crate) fn resolve_account_effective_proxy(
+    store: &AccountsStoreFile,
+    account: &AccountRecord,
+  ) -> Result<Option<Url>, String> {
+    #[cfg(desktop)]
+    if account.provider_id.is_muse() && muse_route::paused(&account.uuid) {
+      return Err("账号网络切换尚未验证或恢复，当前请求已暂停。".into());
+    }
+    Self::resolve_configured_proxy(store, account).map_err(|err| {
+      if account.provider_id.is_muse() {
+        format!("指定代理不可用，账号请求已暂停。{err}")
+      } else {
+        err
+      }
+    })
+  }
+
+  fn resolve_configured_proxy(
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
@@ -3846,6 +4026,10 @@ impl SessionManager {
         loop {
           interval.tick().await;
           mgr_reclaim.reclaim_idle_desktop_webviews(&app_reclaim).await;
+          if !mgr_reclaim.inner.lock().await.store.pending_cleanup.is_empty() {
+            mgr_reclaim.retry_pending_cleanups(&app_reclaim).await;
+            mgr_reclaim.emit_snapshot(&app_reclaim, &mgr_reclaim.get_snapshot().await);
+          }
         }
       });
     }
@@ -3915,12 +4099,8 @@ impl SessionManager {
     }
 
     for key in keys {
-      let deleted = self.delete_profile_for_key_inner(app, &key, true).await;
-      if deleted.is_ok() {
-        let mut locked = self.inner.lock().await;
-        locked.store.pending_cleanup.retain(|k| k != &key);
-        locked.persist_or_notify(MessageWrites::Unchanged);
-      }
+      if cfg!(desktop) && !key.provider_id.is_muse() { continue; }
+      let _ = self.cleanup_one(app, &key).await;
     }
   }
 
@@ -3984,12 +4164,13 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn group_needs_auth_members(locked: &InnerState) -> HashSet<AccountKey> {
-    let busy = |status| matches!(status, GroupReplyStatus::Queued | GroupReplyStatus::Sending
+    let busy = |m: &GroupChatMessage| matches!(m.status, GroupReplyStatus::Queued | GroupReplyStatus::Sending
       | GroupReplyStatus::Streaming | GroupReplyStatus::Reconciling | GroupReplyStatus::WaitingApproval
-      | GroupReplyStatus::NeedsAuth);
+      | GroupReplyStatus::NeedsAuth)
+      || m.task.as_ref().is_some_and(|task| task.submission_unconfirmed);
     let mut protected = HashSet::new();
     for group in &locked.store.group_chats {
-      for msg in group.messages.iter().filter(|m| busy(m.status)) {
+      for msg in group.messages.iter().filter(|m| busy(m)) {
         if let Some(key) = &msg.sender {
           protected.insert(base_account_key(key));
         }
@@ -3997,7 +4178,7 @@ impl SessionManager {
     }
     for chat in &locked.store.cue_direct_chats {
       if chat.provider_id.as_ref().is_some_and(|id| id.is_muse())
-        && chat.messages.iter().rev().any(|m| busy(m.status))
+        && chat.messages.iter().rev().any(busy)
       {
         protected.insert(AccountKey { provider_id: ProviderId::muse(), uuid: chat.account_uuid.clone() });
       }
@@ -4007,15 +4188,7 @@ impl SessionManager {
 
   #[cfg(desktop)]
   fn muse_warm_protected(locked: &InnerState, key: &AccountKey, busy: &HashSet<AccountKey>) -> bool {
-    locked.active_slot.as_ref().is_some_and(|s| s.account_key == *key)
-      || locked.desktop_extra_webviews.iter().any(|(k, ..)| k == key)
-      || locked.in_flight_group_members.keys().any(|k| base_account_key(k) == *key)
-      || busy.contains(key)
-      || locked.warm_pool.get(key).is_some_and(|e| {
-        !e.paint_ready || e.popup_label.is_some()
-          || e.pending_downloads.lock().map_or(true, |pending| !pending.is_empty())
-      })
-      || (key.provider_id.is_muse() && locked.store.settings.muse_warm.pinned.contains(&key.uuid))
+    Self::warm_reason(locked, key, busy, true).is_some()
   }
 
   #[cfg(desktop)]
@@ -4079,20 +4252,6 @@ impl SessionManager {
       .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
       .map(|a| Self::normalized_proxy_group(&locked.store, a))
       .unwrap_or_else(|| (key.provider_id.clone(), String::new()))
-  }
-
-  #[cfg(desktop)]
-  fn has_warm_proxy_conflict(locked: &InnerState, key: &AccountKey) -> bool {
-    let target_group = Self::proxy_group_for_key(locked, key);
-    if let Some(slot) = &locked.active_slot {
-      if slot.account_key != *key && Self::proxy_group_for_key(locked, &slot.account_key) == target_group {
-        return true;
-      }
-    }
-    locked
-      .warm_pool
-      .keys()
-      .any(|k| *k != *key && Self::proxy_group_for_key(locked, k) == target_group)
   }
 
   #[cfg(desktop)]
@@ -4275,12 +4434,11 @@ impl SessionManager {
 
   #[cfg(desktop)]
   async fn reclaim_idle_desktop_webviews(&self, app: &AppHandle) {
+    self.refresh_muse_web_tasks(app).await;
     let now = now_ms();
     let snap_opt = {
       let mut locked = self.inner.lock().await;
       let needs_auth_members = Self::group_needs_auth_members(&locked);
-      let idle_reclaim_mins = locked.store.settings.idle_reclaim_mins;
-      let max_warm = Self::effective_max_warm_views(&locked.store.settings);
       let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
       let mut closed_any = false;
 
@@ -4329,36 +4487,10 @@ impl SessionManager {
         }
       }
 
-      if idle_reclaim_mins > 0 {
-        let idle_ms = (idle_reclaim_mins as u64) * 60_000;
-        let mut candidates: Vec<(AccountKey, u64)> = locked
-          .warm_pool
-          .iter()
-          .filter(|(k, entry)| {
-            entry.paint_ready
-              && entry.last_used_ms > 0
-              && now.saturating_sub(entry.last_used_ms) >= idle_ms
-              && locked.active_slot.as_ref().map(|s| &s.account_key) != Some(*k)
-              && !locked.desktop_extra_webviews.iter().any(|(ek, ..)| ek == *k)
-              && locked.in_flight_group_members.get(*k).copied().unwrap_or(0) == 0
-              && !Self::muse_warm_protected(&locked, k, &needs_auth_members)
-          })
-          .map(|(k, entry)| (k.clone(), entry.last_used_ms))
-          .collect();
-        candidates.sort_by_key(|(_, last_used)| *last_used);
-        let floor = usize::from(locked.store.settings.muse_warm.idle_floor).min(max_warm);
-        let idle_count = locked.warm_pool.keys()
-          .filter(|k| !Self::muse_warm_protected(&locked, k, &needs_auth_members))
-          .count();
-        let keep_recent = locked.warm_pool.len().saturating_sub(idle_count.saturating_sub(floor));
-        for (victim, _) in candidates {
-          if locked.warm_pool.len() <= keep_recent {
-            break;
-          }
-          if let Some(entry) = locked.warm_pool.remove(&victim) {
-            Self::close_warm_entry(app, entry);
-            closed_any = true;
-          }
+      for victim in Self::idle_reclaim_targets(&locked, now, &needs_auth_members) {
+        if let Some(entry) = locked.warm_pool.remove(&victim) {
+          Self::close_warm_entry(app, entry);
+          closed_any = true;
         }
       }
 
@@ -4403,26 +4535,13 @@ impl SessionManager {
           .collect()
       };
 
-      let busy_check_js = r#"(() => {
-  try {
-    const busy = Boolean(
-      (window.__maamWebReplyTracker && window.__maamWebReplyTracker.pending) ||
-      (window.__maamGroupJobs && Object.keys(window.__maamGroupJobs).length > 0)
-    );
-    return JSON.stringify({ busy });
-  } catch (_) {
-    return '{"busy":false}';
-  }
-})()"#;
-
       for (key, wv_label, vid, suspended_flag) in suspend_candidates {
         let Some(wv) = app.get_webview(&wv_label) else {
           continue;
         };
-        if let Some(val) = Self::eval_json_callback(&wv, busy_check_js).await {
-          if val.get("busy").and_then(|v| v.as_bool()).unwrap_or(false) {
-            continue;
-          }
+        if !Self::eval_json_callback(&wv, include_str!("muse_web_task.js")).await
+          .and_then(|val| val.get("task")?.as_str().map(|s| s == "idle")).unwrap_or(false) {
+          continue;
         }
         let still_idle = {
           let locked = self.inner.lock().await;
@@ -4480,11 +4599,16 @@ impl SessionManager {
         }
         let mut hide_label: Option<String> = None;
         if let Some(entry) = locked.warm_pool.get_mut(&old_slot.account_key) {
-          if let Some(popup_label) = entry.popup_label.take() {
-            if let Some(popup_win) = app.get_webview_window(&popup_label) {
-              #[cfg(target_os = "macos")]
-              platform::detach_macos_popup_navigation_delegate(&popup_win);
-              let _ = popup_win.close();
+          // A long foreground session starts its idle timeout when hidden.
+          entry.last_used_ms = now_ms();
+          if !old_slot.account_key.provider_id.is_muse() {
+            entry.popup_lease = None;
+            if let Some(popup_label) = entry.popup_label.take() {
+              if let Some(popup_win) = app.get_webview_window(&popup_label) {
+                #[cfg(target_os = "macos")]
+                platform::detach_macos_popup_navigation_delegate(&popup_win);
+                let _ = popup_win.close();
+              }
             }
           }
           hide_label = Some(entry.webview_label.clone());
@@ -4973,9 +5097,7 @@ impl SessionManager {
           if locked.store.pending_cleanup.contains(&key) {
             return None;
           }
-          let proxy = Self::resolve_account_effective_proxy(&locked.store, a)
-            .ok()
-            .flatten();
+          let proxy = Self::resolve_account_effective_proxy(&locked.store, a).ok()?;
           let pdir = locked.app_data_dir.join("profiles").join(&a.uuid);
           Some((key, proxy, pdir))
         })

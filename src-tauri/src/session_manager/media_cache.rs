@@ -505,43 +505,16 @@ impl SessionManager {
   }
 
   pub(super) fn prune_media_cache_dir(cache_dir: &Path) {
-    let Ok(rd) = std::fs::read_dir(cache_dir) else {
-      return;
-    };
-    let mut entries: Vec<(std::path::PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total_bytes: u64 = 0;
-    for ent in rd.flatten() {
-      let path = ent.path();
-      let Ok(meta) = ent.metadata() else {
-        continue;
-      };
-      if !meta.is_file() {
-        continue;
-      }
-      let len = meta.len();
-      let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-      total_bytes = total_bytes.saturating_add(len);
-      entries.push((path, len, modified));
+    if cache_dir.file_name().and_then(|s| s.to_str()) != Some("media_cache") { return; }
+    if let Some(root) = cache_dir.parent() {
+      let _ = AccountStorage::reclaim_media(root, true);
     }
-    if entries.len() <= 400 && total_bytes <= 1024 * 1024 * 1024 {
-      return;
-    }
-    entries.sort_by_key(|(_, _, modified)| *modified);
-    let recent_cutoff = std::time::SystemTime::now()
-      .checked_sub(std::time::Duration::from_secs(10 * 60))
-      .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-    let mut remaining_count = entries.len();
-    for (path, len, modified) in entries {
-      if remaining_count <= 300 && total_bytes <= 700 * 1024 * 1024 {
-        break;
-      }
-      if modified > recent_cutoff {
-        continue;
-      }
-      if std::fs::remove_file(&path).is_ok() {
-        remaining_count = remaining_count.saturating_sub(1);
-        total_bytes = total_bytes.saturating_sub(len);
-      }
+  }
+
+  pub(super) fn reclaim_detached_media(app_data_dir: &Path) {
+    // A locked file retains its detached index entry and can be retried later.
+    if let Err(err) = AccountStorage::reclaim_media(app_data_dir, false) {
+      eprintln!("缓存清理暂缓，保留原文件。{err}");
     }
   }
 
@@ -1567,6 +1540,94 @@ impl SessionManager {
     }
   }
 
+  // Preview and save share the same route and redirect policy. A missing
+  // owner is not a request for system networking. Local files bypass this path.
+  #[allow(clippy::too_many_arguments)]
+  async fn read_account_media(
+    &self, app: &AppHandle, url: &str, provider: Option<&str>, uuid: Option<&str>,
+    max_bytes: usize, mime: &mut Option<String>, filename: &mut Option<String>,
+  ) -> Result<Vec<u8>, String> {
+    let pid = provider.map(str::trim).and_then(ProviderId::parse)
+      .ok_or("媒体所属账号不明，下载已暂停。请重新打开原会话。")?;
+    let uid = uuid.map(str::trim).filter(|s| !s.is_empty())
+      .ok_or("媒体所属账号不明，下载已暂停。请重新打开原会话。")?;
+    let key = base_account_key(&AccountKey { provider_id: pid, uuid: uid.to_string() });
+    let (proxy, login) = {
+      let locked = self.inner.lock().await;
+      let acc = locked.store.accounts.iter()
+        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or("媒体所属账号已不存在，下载已暂停。")?;
+      (Self::resolve_account_effective_proxy(&locked.store, acc)?, Self::login_version(&locked, &key))
+    };
+    let cookie = if key.provider_id.is_cue() {
+      self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default()
+    } else if key.provider_id.is_xiaodou() {
+      self.read_xiaodou_cookie_header_for_key(app, &key).await.unwrap_or_default()
+    } else {
+      self.read_protocol_cookie_header_for_key(app, &key).await.unwrap_or_default()
+    };
+    let bytes = login.route.run(async {
+      let mut resp = crate::protocol_client::fetch_media_response_with_timeout(
+        proxy.as_ref(), &key.provider_id, &cookie, url, 120,
+      ).await.ok_or("媒体下载已暂停，请检查账号网络或登录状态。")?;
+      if let Some(content_type) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
+        .filter(|value| !value.is_empty())
+      {
+        *mime = Some(content_type);
+      }
+      if filename.is_none() {
+        if let Some(disposition) = resp
+          .headers()
+          .get(reqwest::header::CONTENT_DISPOSITION)
+          .and_then(|value| value.to_str().ok())
+        {
+          if let Some(index) = disposition.to_ascii_lowercase().find("filename=") {
+            let name = disposition[index + 9..]
+              .split(';')
+              .next()
+              .unwrap_or("")
+              .trim()
+              .trim_matches(['"', '\''])
+              .trim();
+            if !name.is_empty() {
+              *filename = Some(name.to_string());
+            }
+          }
+        }
+      }
+      crate::protocol_client::read_media_bytes(&mut resp, max_bytes).await
+        .ok_or("读取媒体失败或超出大小限制，请尝试保存原文件。")
+    }).await??;
+    let locked = self.inner.lock().await;
+    if !Self::same_login(&locked, &key, &login) {
+      return Err("账号登录或网络已更改，已丢弃旧媒体结果。".into());
+    }
+    Ok(bytes)
+  }
+
+  pub async fn preview_account_media(
+    &self, app: &AppHandle, url: String, provider: String, uuid: String,
+  ) -> Result<CachedMediaPayload, String> {
+    use base64::Engine as _;
+    let mut mime = None;
+    let mut name = None;
+    let bytes = self.read_account_media(app, &url, Some(&provider), Some(&uuid),
+      26 * 1024 * 1024, &mut mime, &mut name).await?;
+    let mime_type = Self::detect_media_mime_from_magic(&bytes).map(str::to_owned)
+      .or(mime).unwrap_or_else(|| "application/octet-stream".into());
+    Ok(CachedMediaPayload {
+      filename: name.unwrap_or_else(|| "preview".into()),
+      text_content: Self::extract_utf8_text_preview(&bytes, Some(&mime_type), None, &url),
+      mime_type,
+      size_bytes: bytes.len() as u64,
+      data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })
+  }
+
   pub async fn save_media_url_to_downloads(
     &self,
     app: &AppHandle,
@@ -1599,88 +1660,8 @@ impl SessionManager {
       fetched_mime = Some(mime);
       data
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-      let mut resolved_pid = provider_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(ProviderId::parse);
-      let mut proxy_url: Option<Url> = None;
-      let mut base_key: Option<AccountKey> = None;
-      if account_uuid.as_deref().is_some_and(|s| !s.trim().is_empty()) && resolved_pid.is_none() {
-        return Err("媒体所属账号的服务标识缺失，请重新打开原会话。".to_string());
-      }
-      if let (Some(pid), Some(uid)) = (
-        resolved_pid.clone(),
-        account_uuid
-          .as_deref()
-          .map(str::trim)
-          .filter(|s| !s.is_empty()),
-      ) {
-        let locked = self.inner.lock().await;
-        let key = base_account_key(&AccountKey { provider_id: pid, uuid: uid.to_string() });
-        let acc = locked
-          .store
-          .accounts
-          .iter()
-          .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-          .ok_or_else(|| "媒体所属账号已不存在，下载已暂停。".to_string())?;
-        proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
-        base_key = Some(key);
-      }
-      let cookie_header = if let Some(ref key) = base_key {
-        let pid = &key.provider_id;
-        if pid.is_cue() {
-          self.read_cue_cookie_header_for_key(app, key).await.unwrap_or_default()
-        } else if pid.is_xiaodou() {
-          self.read_xiaodou_cookie_header_for_key(app, key).await.unwrap_or_default()
-        } else {
-          self.read_protocol_cookie_header_for_key(app, key).await.unwrap_or_default()
-        }
-      } else {
-        String::new()
-      };
-      let pid_for_fetch = resolved_pid.take().unwrap_or_else(ProviderId::muse);
-      let mut resp = crate::protocol_client::fetch_media_response_with_timeout(
-        proxy_url.as_ref(),
-        &pid_for_fetch,
-        cookie_header.as_str(),
-        &trimmed,
-        120,
-      )
-      .await
-      .ok_or_else(|| "下载媒体失败，请检查网络或登录后重试".to_string())?;
-      if let Some(content_type) = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| value.split(';').next().unwrap_or(value).trim().to_string())
-        .filter(|value| !value.is_empty())
-      {
-        fetched_mime = Some(content_type);
-      }
-      if desired_name.is_none() {
-        if let Some(disposition) = resp
-          .headers()
-          .get(reqwest::header::CONTENT_DISPOSITION)
-          .and_then(|value| value.to_str().ok())
-        {
-          if let Some(index) = disposition.to_ascii_lowercase().find("filename=") {
-            let name = disposition[index + 9..]
-              .split(';')
-              .next()
-              .unwrap_or("")
-              .trim()
-              .trim_matches(['"', '\''])
-              .trim();
-            if !name.is_empty() {
-              desired_name = Some(name.to_string());
-            }
-          }
-        }
-      }
-      crate::protocol_client::read_media_bytes(&mut resp, max_bytes)
-        .await
-        .ok_or_else(|| "读取媒体数据失败或文件超过 200MB 上限".to_string())?
+      self.read_account_media(app, &trimmed, provider_id.as_deref(), account_uuid.as_deref(),
+        max_bytes, &mut fetched_mime, &mut desired_name).await?
     } else {
       return Err("不支持的媒体链接协议".to_string());
     };
@@ -2640,6 +2621,7 @@ impl SessionManager {
         let _ = old_tx.send(true);
       }
     }
+    let route = crate::proxy_bridge::account_route_guard(&muse_uuid);
 
     let mgr = Arc::clone(self);
     let app_h = app.clone();
@@ -2657,8 +2639,9 @@ impl SessionManager {
       let p_ck = cookie_header.clone();
       let p_sid = clean_sid.clone();
       let p_text = initial_reply_text.clone();
+      let watcher_route = route.clone();
       let poller_handle = tauri::async_runtime::spawn(async move {
-        crate::protocol_muse::run_muse_session_followup_watcher(
+        let _ = watcher_route.run(crate::protocol_muse::run_muse_session_followup_watcher(
           p_px,
           p_ck,
           p_sid,
@@ -2668,22 +2651,21 @@ impl SessionManager {
           max_watch_secs,
           cancel_rx,
           ev_tx,
-        )
-        .await;
+        )).await;
       });
 
       while let Some(ev) = ev_rx.recv().await {
+        if !route.is_current() { break; }
         match ev {
           crate::protocol_muse::MuseFollowupEvent::Completed { text, media } => {
-            let (clean_text, cached_media) = mgr
+            let Ok((clean_text, cached_media)) = route.run(mgr
               .process_reply_text_and_media(
                 text,
                 media,
                 &ProviderId::muse(),
                 proxy_url.as_ref(),
                 &cookie_header,
-              )
-              .await;
+              )).await else { break };
             if clean_text.trim().is_empty() && cached_media.is_empty() {
               continue;
             }
@@ -2691,6 +2673,7 @@ impl SessionManager {
             let mut msg_missing = false;
             {
               let mut locked = mgr.inner.lock().await;
+              if !route.is_current() { break; }
               if let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) {
                 if let Some(existing) = g.messages.iter_mut().find(|gm| gm.id == initial_msg_id) {
                   let mut mutated = false;

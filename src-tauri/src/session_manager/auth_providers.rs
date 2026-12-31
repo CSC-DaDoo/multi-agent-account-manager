@@ -806,6 +806,8 @@ impl SessionManager {
     key: AccountKey,
     view_instance_id: u64,
     oauth_url: String,
+    login: LoginVersion,
+    popup: Option<muse_popup::PopupGuard>,
   ) {
     if key.provider_id.is_hark() {
       self
@@ -813,7 +815,7 @@ impl SessionManager {
         .await;
     } else if key.provider_id.is_muse() {
       self
-        .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url)
+        .trigger_muse_external_google_oauth(app, key, view_instance_id, oauth_url, login, popup)
         .await;
     } else {
       self.open_account_login_in_browser(app, &key, view_instance_id).await;
@@ -827,6 +829,8 @@ impl SessionManager {
     key: AccountKey,
     view_instance_id: u64,
     oauth_url: String,
+    login: LoginVersion,
+    popup: Option<muse_popup::PopupGuard>,
   ) {
     let valid_https = Url::parse(&oauth_url)
       .map(|u| u.scheme() == "https")
@@ -836,21 +840,15 @@ impl SessionManager {
       return;
     }
 
-    let is_visible_extra = Self::is_view_visible_for_popup(
-      &self.active_view_id,
-      &self.visible_extra_view_ids,
-      view_instance_id,
-    );
+    let valid = |locked: &InnerState| {
+      popup.as_ref().is_none_or(|p| p.live())
+        && Self::same_login(locked, &key, &login)
+        && Self::is_view_instance_valid(locked, &key, view_instance_id)
+        && Self::is_view_visible_for_popup(&self.active_view_id, &self.visible_extra_view_ids, view_instance_id)
+    };
     {
       let locked = self.inner.lock().await;
-      let matches = locked
-        .active_slot
-        .as_ref()
-        .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
-        .unwrap_or(false);
-      if !matches && !is_visible_extra {
-        return;
-      }
+      if !valid(&locked) { return; }
     }
 
     let open_url = oauth_url.clone();
@@ -861,12 +859,7 @@ impl SessionManager {
 
     let snap_opt = {
       let mut locked = self.inner.lock().await;
-      let matches = locked
-        .active_slot
-        .as_ref()
-        .map(|s| s.account_key == key && s.view_instance_id == view_instance_id)
-        .unwrap_or(false);
-      if !matches && !is_visible_extra {
+      if !valid(&locked) {
         None
       } else {
         locked.notice = Some(match open_res {

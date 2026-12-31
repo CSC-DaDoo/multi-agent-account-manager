@@ -604,9 +604,10 @@ impl SessionManager {
       let _ = &self.protocol_cookie_read_lock;
       let url = Url::parse(&spec.info.entry_url).map_err(|_| "服务入口地址无效".to_string())?;
       let base_key = base_account_key(key);
-      let (in_warm_pool, profile_dir) = {
+      let (login, in_warm_pool, profile_dir) = {
         let locked = self.inner.lock().await;
         (
+          Self::login_version(&locked, &base_key),
           locked.warm_pool.contains_key(&base_key),
           locked.app_data_dir.join("profiles").join(&base_key.uuid),
         )
@@ -624,6 +625,7 @@ impl SessionManager {
         if let Some(deferred) = Self::load_deferred_windows_cookies(&profile_dir) {
           let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
           if !hdr.trim().is_empty() {
+            let _login_guard = self.lock_current_login(&base_key, &login).await?;
             let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
             {
               let mut sc = self
@@ -652,6 +654,7 @@ impl SessionManager {
             .map(|(header, _)| header);
         }
       }
+      let _login_guard = self.lock_current_login(&base_key, &login).await?;
       if let Ok(ref header) = res {
         if !header.trim().is_empty() {
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
@@ -783,9 +786,10 @@ impl SessionManager {
         }
       }
       if let Some(spec) = resolve_provider(&key.provider_id) {
-        let (in_warm_pool, profile_dir) = {
+        let (login, in_warm_pool, profile_dir) = {
           let locked = self.inner.lock().await;
           (
+            Self::login_version(&locked, &base_key),
             locked.warm_pool.contains_key(&base_key),
             locked.app_data_dir.join("profiles").join(&base_key.uuid),
           )
@@ -807,6 +811,7 @@ impl SessionManager {
               .collect::<Vec<_>>()
               .join("; ");
             if !hdr.trim().is_empty() {
+              let _login_guard = self.lock_current_login(&base_key, &login).await?;
               if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
                 cache.insert(base_key, (hdr.clone(), now_ms()));
               }
@@ -839,6 +844,7 @@ impl SessionManager {
           })
           .filter(|h| !h.trim().is_empty());
         if let Some(hdr) = cached_from_sync {
+          let _login_guard = self.lock_current_login(&base_key, &login).await?;
           if let Ok(mut cache) = self.windows_protocol_cookie_cache.lock() {
             cache.insert(base_key, (hdr.clone(), now_ms()));
           }
@@ -854,6 +860,7 @@ impl SessionManager {
           if let Some(deferred) = deferred_opt {
             let hdr = Self::build_cookie_header_for_hosts(&deferred.specs, &spec.cookie_hosts());
             if !hdr.trim().is_empty() {
+              let _login_guard = self.lock_current_login(&base_key, &login).await?;
               let key_str = format!("{}:{}", base_key.provider_id.as_str(), base_key.uuid);
               {
                 let mut sc = self
@@ -947,7 +954,7 @@ impl SessionManager {
       return false;
     }
     let (proxy_url, profile_dir, bound_thread_url, login) = {
-      let locked = self.inner.lock().await;
+      let mut locked = self.inner.lock().await;
       let Some(acc) = locked.store.accounts.iter().find(|a| {
         a.provider_id == key.provider_id
           && a.uuid == key.uuid
@@ -955,8 +962,17 @@ impl SessionManager {
       }) else {
         return false;
       };
-      let Ok(proxy) = Self::resolve_account_effective_proxy(&locked.store, acc) else {
-        return false;
+      let proxy = match Self::resolve_account_effective_proxy(&locked.store, acc) {
+        Ok(proxy) => proxy,
+        Err(err) => {
+          if key.provider_id.is_muse() {
+            locked.account_page_errors.insert(key.clone(), format!("proxy:{err}"));
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+          return false;
+        }
       };
       let bound_thread = locked
         .store
@@ -971,7 +987,7 @@ impl SessionManager {
         proxy,
         locked.app_data_dir.join("profiles").join(&key.uuid),
         bound_thread,
-        acc.auth_updated_at_ms,
+        Self::login_version(&locked, &key),
       )
     };
     let cookie_header = if allow_cold_spawn {
@@ -987,9 +1003,20 @@ impl SessionManager {
     }
 
     let (qt, qp, qd) = if key.provider_id.is_muse() {
-      match crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
+      let Ok(status) = login.route.run(crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header)).await else { return false; };
+      match status {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           (st.quota_text, st.quota_percent, st.quota_detail)
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(_) if proxy_url.is_some() => {
+          let mut locked = self.inner.lock().await;
+          if Self::same_login(&locked, &key, &login) {
+            locked.account_page_errors.insert(key.clone(), "proxy:额度查询已暂停，请检查指定代理及服务连接。".into());
+            let snap = Self::snapshot_from_locked(&locked);
+            drop(locked);
+            self.emit_snapshot(app, &snap);
+          }
+          return false;
         }
         _ => return false,
       }
@@ -1029,7 +1056,7 @@ impl SessionManager {
     }
     let changed = {
       let mut locked = self.inner.lock().await;
-      if !Self::same_login(&locked, &key, login) { return false; }
+      if !Self::same_login(&locked, &key, &login) { return false; }
       Self::apply_quota_only_locked(&mut locked, &key, qt, qp, qd, persist_and_emit)
     };
     if changed && persist_and_emit {
@@ -1189,7 +1216,7 @@ impl SessionManager {
     key: AccountKey,
     emit_notice: bool,
   ) -> Result<ManagerSnapshot, String> {
-    let (proxy_url, profile_dir, bound_thread_url, was_authenticated, auth_updated_at_ms) = {
+    let (proxy_url, profile_dir, bound_thread_url, was_authenticated, auth_updated_at_ms, login) = {
       let locked = self.inner.lock().await;
       if cfg!(desktop) && !emit_notice
         && (!key.provider_id.is_muse() || locked.store.settings.muse_warm.paused.contains(&key.uuid))
@@ -1218,6 +1245,7 @@ impl SessionManager {
         bound_thread_url,
         acc.auth_state == AuthState::Authenticated,
         acc.auth_updated_at_ms,
+        Self::login_version(&locked, &key),
       )
     };
     let cookie_header = match self.read_protocol_cookie_header_for_key(app, &key).await {
@@ -1315,13 +1343,17 @@ impl SessionManager {
       }
     } else if key.provider_id.is_muse() {
       let mut outcome =
-        crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header).await;
+        login.route.run(crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &cookie_header)).await?;
       if matches!(outcome, crate::protocol_client::ProtocolOutcome::NeedsAuth(_)) && was_authenticated {
-        self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+        {
+          let locked = self.inner.lock().await;
+          if !Self::same_login(&locked, &key, &login) { return Ok(Self::snapshot_from_locked(&locked)); }
+          self.invalidate_windows_protocol_cookie_cache(&base_account_key(&key));
+        }
         if let Ok(fresh_cookie) = self.read_protocol_cookie_header_for_key(app, &key).await {
           if !fresh_cookie.trim().is_empty() && fresh_cookie != cookie_header {
             outcome =
-              crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &fresh_cookie).await;
+              login.route.run(crate::protocol_muse::fetch_account_status(proxy_url.as_ref(), &fresh_cookie)).await?;
           }
         }
       }
@@ -1329,12 +1361,12 @@ impl SessionManager {
         crate::protocol_client::ProtocolOutcome::Ok(st) => {
           let _ = self
             .apply_metadata_for_login(app, key.clone(), 0, None, None, None,
-              st.quota_text, st.quota_percent, st.quota_detail, Some(auth_updated_at_ms))
+              st.quota_text, st.quota_percent, st.quota_detail, Some(&login))
             .await;
           #[cfg(target_os = "macos")]
           self.refresh_account_cookie_expiry(app, key.clone(), emit_notice).await;
           let mut locked = self.inner.lock().await;
-          if !Self::same_login(&locked, &key, auth_updated_at_ms) { return Ok(Self::snapshot_from_locked(&locked)); }
+          if !Self::same_login(&locked, &key, &login) { return Ok(Self::snapshot_from_locked(&locked)); }
           locked.account_page_errors.remove(&key);
           if emit_notice {
             locked.notice = Some("已同步 Muse 轻量协议状态与额度".to_string());
@@ -1346,10 +1378,11 @@ impl SessionManager {
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
           self
-            .apply_logout_for_login(app, key, 0, "muse_refresh_needs_auth", Some(auth_updated_at_ms))
+            .apply_logout_for_login(app, key.clone(), 0, "muse_refresh_needs_auth", Some(&login))
             .await;
           let mut locked = self.inner.lock().await;
-          if emit_notice {
+          if emit_notice && locked.store.accounts.iter().any(|a| a.uuid == key.uuid
+            && a.provider_id == key.provider_id && a.auth_state == AuthState::LoggedOut) {
             locked.notice = Some(msg);
           }
           let snap = Self::snapshot_from_locked(&locked);
@@ -1366,6 +1399,7 @@ impl SessionManager {
             &err,
           );
           let mut locked = self.inner.lock().await;
+          if !Self::same_login(&locked, &key, &login) { return Ok(Self::snapshot_from_locked(&locked)); }
           locked.account_page_errors.insert(key, format!("proxy:{err}"));
           if emit_notice {
             locked.notice = Some(err);
@@ -1829,6 +1863,8 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
+    #[cfg(desktop)]
+    if enabled && key.provider_id.is_muse() { self.refresh_muse_web_tasks(app).await; }
     let (is_active, is_authed, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
@@ -1837,6 +1873,12 @@ impl SessionManager {
         .iter()
         .position(|a| a.provider_id == provider_id && a.uuid == uuid)
         .ok_or_else(|| "未找到对应的账号记录".to_string())?;
+      #[cfg(desktop)]
+      if enabled && key.provider_id.is_muse() {
+        if let Some(reason) = Self::warm_task_reason(&locked, &key, &Self::group_needs_auth_members(&locked)) {
+          return Err(format!("{reason}，暂不能切换为轻量模式"));
+        }
+      }
       let changed = locked.store.accounts[idx].lightweight_chat != enabled;
       let mut store_dirty = false;
       if changed {
@@ -1938,8 +1980,18 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
+    #[cfg(desktop)]
+    if enabled { self.refresh_muse_web_tasks(app).await; }
     let (changed_count, need_switch_key, snap) = {
       let mut locked = self.inner.lock().await;
+      #[cfg(desktop)]
+      if enabled {
+        let busy = Self::group_needs_auth_members(&locked);
+        if locked.warm_pool.keys().any(|key| key.provider_id.is_muse()
+          && Self::warm_task_reason(&locked, key, &busy).is_some()) {
+          return Err("存在未完成的网页任务，暂不能批量切换为轻量模式".into());
+        }
+      }
       let mut target_keys: Vec<(ProviderId, String)> = Vec::new();
       let mut changed_count = 0usize;
       for acc in &mut locked.store.accounts {

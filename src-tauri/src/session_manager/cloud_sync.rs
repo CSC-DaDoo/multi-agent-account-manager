@@ -919,6 +919,9 @@ impl SessionManager {
           provider_id: incoming.provider_id.clone(),
           uuid: incoming.uuid.clone(),
         };
+        if locked.store.pending_cleanup.iter().any(|k| k.uuid.eq_ignore_ascii_case(&acc_key.uuid)) {
+          continue;
+        }
         #[cfg(desktop)]
         let active_login_guard_ms: Option<u64> = if locked
           .active_slot
@@ -1812,7 +1815,21 @@ impl SessionManager {
         ));
       }
 
+      // Replacing a subscription can change routing without changing any
+      // account's saved pool ID. Retire only clients for the changed pool.
+      for account in locked.store.accounts.iter().filter(|a| a.provider_id.is_muse()) {
+        let Some(pool_id) = account.proxy_pool_id.as_deref() else { continue };
+        let old = previous.proxy_pools.iter().find(|p| p.id == pool_id);
+        let new = locked.store.proxy_pools.iter().find(|p| p.id == pool_id);
+        if old != new && !proxy_changed_keys.iter().any(|k| k.uuid == account.uuid) {
+          proxy_changed_keys.push(AccountKey { provider_id: account.provider_id.clone(), uuid: account.uuid.clone() });
+        }
+      }
       for key in &proxy_changed_keys {
+        if key.provider_id.is_muse() {
+          crate::proxy_bridge::invalidate_account_route(&key.uuid);
+          crate::protocol_muse::invalidate_account_caches(&key.uuid);
+        }
         if let Some(acc) = locked
           .store
           .accounts
@@ -2061,9 +2078,7 @@ impl SessionManager {
         .retain(|_, ts| sync_mark_ts.saturating_sub(*ts) <= 180_000);
       for key in &refreshed_keys {
         Self::clear_translate_thread_cache_for_account(&key.provider_id, &key.uuid);
-        if key.provider_id.is_muse() {
-          crate::protocol_muse::invalidate_account_caches(&key.uuid);
-        }
+        Self::retire_muse_login(&mut locked, key);
         if key.provider_id.is_gemini() {
           let pdir = locked.app_data_dir.join("profiles").join(&key.uuid);
           crate::protocol_gemini::clear_persisted_state(&pdir, &key.uuid);
@@ -6403,6 +6418,9 @@ impl SessionManager {
           provider_id: item.account.provider_id.clone(),
           uuid: item.account.uuid.clone(),
         };
+        if locked.store.pending_cleanup.iter().any(|k| k.uuid.eq_ignore_ascii_case(&key.uuid)) {
+          continue;
+        }
         let Some(spec) = resolve_provider(&key.provider_id) else {
           continue;
         };
@@ -6500,7 +6518,9 @@ impl SessionManager {
         .is_ok();
       if wrote {
         if key.provider_id.is_muse() {
-          crate::protocol_muse::invalidate_account_caches(&key.uuid);
+          let mut locked = self.inner.lock().await;
+          Self::retire_muse_login(&mut locked, &key);
+          locked.recent_synced_cookie_keys.remove(&key);
         }
         if key.provider_id.is_plugin() {
           let dir = self.app_data_dir().await;

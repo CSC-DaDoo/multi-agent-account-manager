@@ -50,6 +50,52 @@
   }
 
   #[tokio::test]
+  async fn muse_logout_import_and_recreation_invalidate_only_the_affected_login() {
+    let temp = std::env::temp_dir().join(format!("muse-login-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let mgr = SessionManager::new(temp.clone());
+    let a = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let b = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    {
+      let mut locked = mgr.inner.lock().await;
+      for key in [&a, &b] {
+        let mut account = make_test_account(ProviderId::muse(), &key.uuid, "same alias");
+        account.auth_state = AuthState::Authenticated;
+        account.auth_updated_at_ms = 77;
+        locked.store.accounts.push(account);
+      }
+      let login_a = SessionManager::login_version(&locked, &a);
+      let login_b = SessionManager::login_version(&locked, &b);
+      assert!(!SessionManager::same_login(&locked, &b, &login_a));
+      SessionManager::apply_logged_out_state_locked(&mut locked, &a, 0).unwrap();
+      assert!(!SessionManager::same_login(&locked, &a, &login_a));
+      assert!(SessionManager::same_login(&locked, &b, &login_b));
+      let logged_out = SessionManager::login_version(&locked, &a);
+      let (_, became_auth, ..) = SessionManager::apply_detected_metadata_locked(
+        &mut locked, &a, 0, None, None, None, None, None, None);
+      assert!(became_auth);
+      // Simulate an imported bundle with the same timestamp as the old session.
+      locked.store.accounts[0].auth_updated_at_ms = 77;
+      assert!(!SessionManager::same_login(&locked, &a, &logged_out));
+      assert!(!SessionManager::same_login(&locked, &a, &login_a));
+      let replaced = SessionManager::login_version(&locked, &a);
+      SessionManager::retire_muse_login(&mut locked, &a);
+      assert!(!SessionManager::same_login(&locked, &a, &replaced));
+      let deleted = SessionManager::login_version(&locked, &a);
+      let original = locked.store.accounts.remove(0);
+      SessionManager::retire_muse_login(&mut locked, &a);
+      locked.store.accounts.push(original);
+      assert!(!SessionManager::same_login(&locked, &a, &deleted));
+      let rerouted = SessionManager::login_version(&locked, &a);
+      crate::proxy_bridge::invalidate_account_route(&a.uuid);
+      assert!(!SessionManager::same_login(&locked, &a, &rerouted));
+      assert!(SessionManager::same_login(&locked, &b, &login_b));
+    }
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(temp);
+  }
+
+  #[tokio::test]
   async fn reorder_accounts_updates_only_target_provider_and_validates() {
     let temp_dir = std::env::temp_dir().join(format!("maam-reorder-test-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
@@ -88,11 +134,11 @@
     {
       let mut locked = mgr.inner.lock().await;
       let key = AccountKey { provider_id: ProviderId::muse(), uuid: m1.to_string() };
-      let stamp = locked.store.accounts[0].auth_updated_at_ms;
-      assert!(SessionManager::same_login(&locked, &key, stamp));
-      locked.store.accounts[0].auth_updated_at_ms = stamp + 1;
-      assert!(!SessionManager::same_login(&locked, &key, stamp));
-      locked.store.accounts[0].auth_updated_at_ms = stamp;
+      let stamp = SessionManager::login_version(&locked, &key);
+      assert!(SessionManager::same_login(&locked, &key, &stamp));
+      locked.store.accounts[0].auth_updated_at_ms += 1;
+      assert!(!SessionManager::same_login(&locked, &key, &stamp));
+      locked.store.accounts[0].auth_updated_at_ms -= 1;
     }
     let snap = mgr
       .reorder_accounts("muse", vec![m3.to_string(), m1.to_string(), m2.to_string()])
@@ -1246,11 +1292,12 @@
     locked.warm_pool.insert(
       k1.clone(),
       WarmDesktopEntry {
+        web_task: None,
         pending_downloads: Default::default(),
         account_key: k1.clone(),
         view_instance_id: vid,
         webview_label: "wv-err-test".to_string(),
-        popup_label: None,
+        popup_label: None, popup_lease: None,
         paint_ready: true,
         readiness: tokio::sync::watch::channel(Ok(true)).0,
         staged_painted: true,
@@ -1391,11 +1438,12 @@
     locked.warm_pool.insert(
       key.clone(),
       WarmDesktopEntry {
+        web_task: None,
         pending_downloads: Default::default(),
         account_key: key.clone(),
         view_instance_id: vid,
         webview_label: "wv-soft-test".to_string(),
-        popup_label: None,
+        popup_label: None, popup_lease: None,
         paint_ready: true,
         readiness: tokio::sync::watch::channel(Ok(true)).0,
         staged_painted: true,
@@ -1624,11 +1672,12 @@
     locked.warm_pool.insert(
       key.clone(),
       WarmDesktopEntry {
+        web_task: None,
         pending_downloads: Default::default(),
         account_key: key.clone(),
         view_instance_id: vid,
         webview_label: "wv-pingpong".to_string(),
-        popup_label: None,
+        popup_label: None, popup_lease: None,
         paint_ready: true,
         readiness: tokio::sync::watch::channel(Ok(true)).0,
         staged_painted: true,
@@ -3452,4 +3501,224 @@
     assert_eq!(ids, vec!["m-133", "m-2"]);
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+  #[cfg(desktop)]
+  #[test]
+  fn muse_pool_requires_fresh_preview_and_explicit_release_or_unpin() {
+    let mut a = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000056", "a");
+    a.proxy_pool_id = Some("pool".into());
+    a.proxy_pool_node_id = Some("missing".into());
+    let key = AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() };
+    let chosen = HashSet::from([(key.provider_id.clone(), key.uuid.clone())]);
+    let empty = HashSet::new();
+    let mut edit = ProxyPoolAccountAssignment {
+      member: key, node_id: a.proxy_pool_node_id.clone(),
+      review: Some(ProxyPoolBindingReview {
+        pool_id: a.proxy_pool_id.clone(), node_id: a.proxy_pool_node_id.clone(),
+        release: false, unpin: false,
+      }),
+    };
+    let check = |targets: &HashSet<(ProviderId, String)>, edits: &[ProxyPoolAccountAssignment]| {
+      SessionManager::check_pool_review(std::slice::from_ref(&a), "pool", targets, edits)
+    };
+    assert!(check(&chosen, std::slice::from_ref(&edit)).is_ok());
+    assert!(check(&empty, &[]).is_err());
+    assert!(check(&empty, std::slice::from_ref(&edit)).is_err());
+    edit.node_id = None;
+    assert!(check(&chosen, std::slice::from_ref(&edit)).is_err());
+    edit.review.as_mut().unwrap().unpin = true;
+    assert!(check(&chosen, std::slice::from_ref(&edit)).is_ok());
+    edit.review.as_mut().unwrap().release = true;
+    assert!(check(&empty, std::slice::from_ref(&edit)).is_ok());
+    edit.review.as_mut().unwrap().node_id = Some("previous".into());
+    assert!(check(&empty, std::slice::from_ref(&edit)).is_err());
+  }
+
+  #[test]
+  fn muse_network_pauses_broken_bindings_without_blocking_system_accounts() {
+    let store = AccountsStoreFile::default();
+    let mut a = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000056", "a");
+    let b = make_test_account(ProviderId::muse(), "00000000-0000-4000-8000-000000000057", "b");
+    a.proxy_pool_id = Some("gone".into());
+    a.proxy_pool_node_id = Some("missing".into());
+    assert!(SessionManager::resolve_account_effective_proxy(&store, &a).unwrap_err().contains("已暂停"));
+    a.proxy_pool_id = None;
+    assert!(SessionManager::resolve_account_effective_proxy(&store, &a).is_err());
+    a.proxy_pool_node_id = None;
+    a.proxy_via_relay = true;
+    assert!(SessionManager::resolve_account_effective_proxy(&store, &a).is_err());
+    assert_eq!(SessionManager::resolve_account_effective_proxy(&store, &b), Ok(None));
+  }
+
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn muse_admission_rechecks_task_conflict_capacity_and_forced_release() {
+    let dir = std::env::temp_dir().join(format!("muse-admit-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = SessionManager::new(dir.clone());
+    let mut state = mgr.inner.lock().await;
+    let a = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let b = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let c = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    for key in [&a, &b, &c] {
+      let mut account = make_test_account(ProviderId::muse(), &key.uuid, "same name");
+      account.auth_state = AuthState::Authenticated;
+      state.store.accounts.push(account);
+    }
+    state.warm_pool.insert(a.clone(), test_warm_entry(&a, 1));
+    state.store.settings.max_warm_desktop_views = 2;
+    state.store.settings.isolate_same_proxy_keep_alive = true;
+    let plan = SessionManager::admission_plan;
+    for kind in [OpenKind::Switch(9), OpenKind::Group, OpenKind::Extra, OpenKind::Hover,
+      OpenKind::Manual, OpenKind::Startup, OpenKind::Refill] {
+      assert!(plan(&state, &b, kind).is_err());
+    }
+    let busy = HashSet::new();
+    assert!(SessionManager::can_force_muse_release(&state, &a, &busy));
+    state.warm_pool.get_mut(&a).unwrap().popup_label = Some("authorize".to_string());
+    assert!(!SessionManager::can_force_muse_release(&state, &a, &busy));
+    state.warm_pool.get_mut(&a).unwrap().popup_label = None;
+    state.store.settings.isolate_same_proxy_keep_alive = false;
+    assert!(plan(&state, &b, OpenKind::Group).unwrap().is_empty());
+    state.warm_pool.insert(c.clone(), test_warm_entry(&c, 2));
+    assert!(plan(&state, &b, OpenKind::Extra).is_err());
+    state.warm_pool.get_mut(&c).unwrap().web_task = None;
+    assert!(plan(&state, &b, OpenKind::Startup).is_err());
+    assert_eq!(plan(&state, &b, OpenKind::Switch(10)).unwrap(), vec![c.clone()]);
+    state.store.settings.muse_warm.pinned.push(c.uuid.clone());
+    assert!(plan(&state, &b, OpenKind::Switch(10)).is_err());
+    state.store.settings.muse_warm.pinned.clear();
+    state.store.settings.isolate_same_proxy_keep_alive = true;
+    state.warm_pool.remove(&c);
+    state.warm_pool.get_mut(&a).unwrap().web_task = None;
+    assert_eq!(plan(&state, &b, OpenKind::Group).unwrap(), vec![a]);
+    drop(state);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn pending_muse_cleanup_survives_restart_and_cannot_delete_reassigned_profiles() {
+    let dir = std::env::temp_dir().join(format!("muse-cleanup-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let selected = HashSet::from([key.clone()]);
+    let mut record = make_test_account(ProviderId::muse(), &key.uuid, "A");
+    record.auth_state = AuthState::Authenticated;
+    {
+      let manager = SessionManager::new(dir.clone());
+      let mut state = manager.inner.lock().await;
+      state.store.accounts.push(record.clone());
+      let flight = MuseInFlightGuard::enter(&manager.in_flight_protocol_muse, key.clone());
+      assert!(manager.ensure_muse_removal_idle(&state, &selected).is_err());
+      drop(flight);
+      assert!(manager.ensure_muse_removal_idle(&state, &selected).is_ok());
+      assert!(SessionManager::cleanup_ownership(&state, &key).is_err());
+      SessionManager::remove_accounts_from_store(&mut state.store, &selected);
+      state.persist_metadata().unwrap();
+    }
+    {
+      let manager = SessionManager::new(dir.clone());
+      let mut state = manager.inner.lock().await;
+      assert_eq!(SessionManager::cleanup_ownership(&state, &key), Ok(true));
+      state.store.accounts.push(record);
+      assert!(SessionManager::cleanup_ownership(&state, &key).is_err());
+      state.store.accounts[0].auth_state = AuthState::LoggedOut;
+      assert_eq!(SessionManager::cleanup_ownership(&state, &key), Ok(false));
+      state.store.accounts[0].provider_id = ProviderId::cue();
+      assert!(SessionManager::cleanup_ownership(&state, &key).is_err());
+    }
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[cfg(desktop)]
+  fn test_warm_entry(k: &AccountKey, id: u64) -> WarmDesktopEntry {
+    WarmDesktopEntry {
+      web_task: Some("网页生成中"),
+      pending_downloads: Default::default(),
+      account_key: k.clone(),
+      view_instance_id: id,
+      webview_label: format!("task-{id}"),
+      popup_label: None, popup_lease: None,
+      paint_ready: true,
+      readiness: tokio::sync::watch::channel(Ok(true)).0,
+      staged_painted: true,
+      navigation_reached: true,
+      load_gen: Arc::new(AtomicU64::new(1)),
+      last_url: None,
+      captured_identity_hint: None,
+      watcher_running: false,
+      probe_notify: Arc::new(tokio::sync::Notify::new()),
+      last_used_ms: 1,
+      proxy_timeout_deadline_ms: 0,
+      alive_flag: Arc::new(AtomicBool::new(true)),
+      suspended: Arc::new(AtomicBool::new(false)),
+    }
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn muse_idle_timeout_floor_and_foreground_are_independent() {
+    let dir = std::env::temp_dir().join(format!("muse-idle-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = SessionManager::new(dir.clone());
+    let mut state = mgr.inner.lock().await;
+    let keys: Vec<_> = (0..6).map(|id| {
+      let k = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+      let mut entry = test_warm_entry(&k, id);
+      entry.last_used_ms = 1 + id;
+      if id != 2 { entry.web_task = None; }
+      state.warm_pool.insert(k.clone(), entry);
+      k
+    }).collect();
+    state.active_slot = Some(ActiveSessionSlot { account_key: keys[0].clone(), view_instance_id: 0,
+      switch_seq: 1, committed: true });
+    state.store.settings.muse_warm.pinned.push(keys[1].uuid.clone());
+    let busy = HashSet::from([keys[3].clone()]);
+    state.store.settings.max_warm_desktop_views = 6;
+    let targets = SessionManager::idle_reclaim_targets;
+    state.store.settings.idle_reclaim_mins = 0;
+    assert!(targets(&state, u64::MAX, &busy).is_empty());
+    state.store.settings.idle_reclaim_mins = 1;
+    assert!(targets(&state, 60_004, &busy).is_empty());
+    assert_eq!(targets(&state, 60_005, &busy), vec![keys[4].clone()]);
+    assert_eq!(targets(&state, 60_006, &busy), keys[4..].to_vec());
+    state.store.settings.muse_warm.idle_floor = 1;
+    assert_eq!(targets(&state, 60_006, &busy), vec![keys[4].clone()]);
+    state.store.settings.muse_warm.idle_floor = 2;
+    assert!(targets(&state, 60_006, &busy).is_empty());
+    drop(state);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[tokio::test]
+  async fn muse_cookie_writer_is_scoped_cancellable_and_stale_writes_fail() {
+    let dir = std::env::temp_dir().join(format!("muse-writes-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let manager = SessionManager::new(dir.clone());
+    let mut state = manager.inner.lock().await;
+    let a = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let b = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    for key in [&a, &b] {
+      state.store.accounts.push(make_test_account(ProviderId::muse(), &key.uuid, "same"));
+    }
+    let old = SessionManager::login_version(&state, &a);
+    let (lease, stamp) = SessionManager::reserve_cookie_write(&mut state, &a, true).unwrap().unwrap();
+    let other = SessionManager::reserve_cookie_write(&mut state, &b, true).unwrap().unwrap();
+    assert!(!SessionManager::same_login(&state, &a, &old));
+    assert!(SessionManager::reserve_cookie_write(&mut state, &a, false).is_err());
+    assert!(SessionManager::check_cookie_write(&state, &a, Some(&stamp)).is_ok());
+    SessionManager::retire_muse_login(&mut state, &a);
+    assert!(SessionManager::check_cookie_write(&state, &a, Some(&stamp)).is_err());
+    assert!(SessionManager::check_cookie_write(&state, &b, Some(&other.1)).is_ok());
+    drop(lease);
+    assert!(SessionManager::reserve_cookie_write(&mut state, &a, true).is_ok());
+    state.store.pending_cleanup.push(a.clone());
+    assert!(SessionManager::reserve_cookie_write(&mut state, &a, true).is_err());
+    drop(state);
+    drop(manager);
+    let _ = std::fs::remove_dir_all(dir);
   }

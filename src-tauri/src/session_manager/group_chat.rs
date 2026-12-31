@@ -3115,6 +3115,15 @@ impl SessionManager {
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    self.sync_group_message_checked(app, group_id, msg_id, None).await
+  }
+
+  // Network-change checks are read-only on the service. Match the original
+  // member and receipt, and do not resume downstream workflow steps.
+  pub(super) async fn sync_group_message_checked(
+    self: &Arc<Self>, app: &AppHandle, group_id: String, msg_id: String,
+    check_only: Option<&AccountKey>,
+  ) -> Result<ManagerSnapshot, String> {
     let is_dot_reply = {
       let locked = self.inner.lock().await;
       locked.store.group_chats.iter().find(|group| group.id == group_id)
@@ -3122,6 +3131,9 @@ impl SessionManager {
         .and_then(|message| message.sender.as_ref())
         .is_some_and(|member| member.provider_id.is_dot())
     };
+    if check_only.is_some() && is_dot_reply {
+      return Err("待确认任务的成员已更改。".into());
+    }
     if is_dot_reply {
       return self.recover_unconfirmed_group_reply(app, &group_id, &msg_id).await?
         .ok_or_else(|| "当前消息没有待同步的 Dot 请求".to_string());
@@ -3138,6 +3150,12 @@ impl SessionManager {
           let member_key = message.sender.clone()?;
           if !member_key.provider_id.is_muse() && !member_key.provider_id.is_xiaodou() {
             return None;
+          }
+          if let Some(expected) = check_only {
+            if base_account_key(&member_key) != *expected || message.status != GroupReplyStatus::Error
+              || !message.task.as_ref().is_some_and(|t| t.submission_unconfirmed) {
+              return None;
+            }
           }
           let previous_status = message.status;
           let bound_url = if member_key.provider_id.is_muse()
@@ -3176,6 +3194,9 @@ impl SessionManager {
         None
       }
     };
+    if check_only.is_some() && muse_sync_ctx.is_none() {
+      return Err("回执状态已变化，请刷新后重试。".into());
+    }
     if let Some((member_key, previous_status, bound_url, proxy_url, app_data_dir, member_lock)) =
       muse_sync_ctx
     {
@@ -3323,7 +3344,7 @@ impl SessionManager {
             )
             .await;
           drop(_member_guard);
-          if updated_ok && previous_status != GroupReplyStatus::Done {
+          if check_only.is_none() && updated_ok && previous_status != GroupReplyStatus::Done {
             self
               .resume_group_workflow_after_recovery(app, &group_id, &msg_id)
               .await;
@@ -3703,24 +3724,17 @@ impl SessionManager {
     app: &AppHandle,
     key: &AccountKey,
   ) -> Result<(tauri::Webview, u64), String> {
-    let (account, pending_view) = {
+    let account = {
       let locked = self.inner.lock().await;
       let account = Self::find_group_member_account_locked(&locked, key)
         .ok_or_else(|| "账号不存在或已被移除".to_string())?;
       if account.auth_state == AuthState::LoggedOut {
         return Err("该账号当前处于未登录状态，请先前往登录".to_string());
       }
-      let pending_view = locked.warm_pool.get(key).map(|entry| {
-        (entry.view_instance_id, entry.readiness.subscribe())
-      });
-      (account.clone(), pending_view)
+      account.clone()
     };
-
-    let (view_id, mut readiness) = match pending_view {
-      Some(view) => view,
-      None => self.prewarm_desktop_account_with_limit(app, account, true).await?
-        .ok_or_else(|| "未能启动该成员页面，请前往该账号页确认状态".to_string())?,
-    };
+    let (view_id, mut readiness) = self.prewarm_desktop_account_with_limit(app, account, true).await?
+      .ok_or_else(|| "未能启动该成员页面，请前往该账号页确认状态".to_string())?;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(50);
     loop {
       if readiness.borrow_and_update().clone()? {

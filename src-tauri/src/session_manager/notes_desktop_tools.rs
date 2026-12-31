@@ -7,7 +7,8 @@ enum TranslateCandidate {
     key: AccountKey,
     alias: String,
     provider_label: &'static str,
-    proxy: Option<Url>,
+    proxy: Result<Option<Url>, String>,
+    route: crate::proxy_bridge::AccountRouteGuard,
     timezone: Option<String>,
   },
   ExternalAgent(crate::storage::ExternalAgentRecord),
@@ -3355,6 +3356,10 @@ impl SessionManager {
         self.hide_foreground_slot(app, next_seq, &mut locked).await;
       }
 
+      Self::retire_muse_login(&mut locked, &key);
+      locked.recent_synced_cookie_keys.remove(&key);
+      self.invalidate_windows_protocol_cookie_cache(&key);
+      self.invalidate_sync_cookie_cache(&key);
       locked.store.accounts[idx].auth_state = if key.provider_id.is_custom() {
         AuthState::Authenticated
       } else {
@@ -3417,7 +3422,7 @@ impl SessionManager {
       tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     }
 
-    match self.delete_profile_for_key_inner(app, &key, false).await {
+    match self.cleanup_one(app, &key).await {
       Ok(()) => {
         crate::observability::log_account_audit(
           provider_id.as_str(),
@@ -3426,12 +3431,7 @@ impl SessionManager {
           if force { "forced" } else { "ok" },
           "profile_cleared",
         );
-        let snap = {
-          let mut locked = self.inner.lock().await;
-          locked.store.pending_cleanup.retain(|k| k != &key);
-          locked.persist_metadata()?;
-          Self::snapshot_from_locked(&locked)
-        };
+        let snap = self.get_snapshot().await;
         if was_active {
           return self.switch_account_internal(app, key, false).await;
         }
@@ -3504,6 +3504,8 @@ impl SessionManager {
     muse_video_cooldown_hours: Option<u16>,
     muse_video_max_switches: Option<u8>,
   ) -> Result<ManagerSnapshot, String> {
+    #[cfg(desktop)]
+    self.refresh_muse_web_tasks(app).await;
     let shortcut = raw_shortcut.trim().to_string();
     if shortcut.chars().count() > 80 {
       return Err("全局快捷键长度过长".to_string());
@@ -3886,8 +3888,12 @@ impl SessionManager {
           alias,
           provider_label,
           proxy,
+          route,
           timezone,
         } => {
+          // Only Ok(None) authorizes a system-network request. Never convert
+          // an unavailable binding into an unproxied translation.
+          let proxy = proxy.as_ref().map_err(|err| format!("「{alias}」翻译已暂停。{err}"))?;
           let thread_cache_key = translate_thread_cache_key(&key.provider_id, &key.uuid);
           let cached_thread = translate_thread_urls_map()
             .lock()
@@ -3950,13 +3956,12 @@ impl SessionManager {
               }
             };
             if key.provider_id.is_muse() {
-              crate::protocol_muse::send_side_chat_prompt(
+              route.run(crate::protocol_muse::send_side_chat_prompt(
                 &key.uuid,
                 proxy.as_ref(),
                 &cookie_header,
                 &prompt,
-              )
-              .await
+              )).await?
             } else if key.provider_id.is_hark() {
               crate::protocol_hark::send_and_poll_reply(
                 proxy.as_ref(),
@@ -4024,6 +4029,9 @@ impl SessionManager {
             }
           };
 
+          if !route.is_current() {
+            return Err("翻译账号的网络已更改，旧结果已丢弃。".into());
+          }
           match outcome {
             crate::protocol_client::ProtocolOutcome::Ok(reply) if !reply.text.trim().is_empty() => {
               let turl = reply.thread_url.as_deref().map(str::trim).unwrap_or("");
@@ -4135,9 +4143,7 @@ impl SessionManager {
           provider_id: a.provider_id.clone(),
           uuid: a.uuid.clone(),
         };
-        let proxy = Self::resolve_account_effective_proxy(&locked.store, a)
-          .ok()
-          .flatten();
+        let proxy = Self::resolve_account_effective_proxy(&locked.store, a);
         let alias = if a.alias.trim().is_empty() {
           a.uuid.clone()
         } else {
@@ -4149,6 +4155,7 @@ impl SessionManager {
           alias,
           provider_label,
           proxy,
+          route: crate::proxy_bridge::account_route_guard(&a.uuid),
           timezone: a.timezone.clone(),
         }
       };
@@ -4347,9 +4354,7 @@ impl SessionManager {
               relay_pool_id.as_deref(),
               relay_proxy_url.as_deref(),
             )
-            .await
-            .ok()
-            .flatten()
+            .await.map_err(|_| "指定中转不可用，翻译已暂停。".to_string())?
         }
         #[cfg(not(desktop))]
         {
@@ -4361,6 +4366,9 @@ impl SessionManager {
       let _ = (relay_pool_id, relay_proxy_url);
       None
     };
+    if relay_enabled && relay_proxy_cfg.is_none() {
+      return Err("指定中转尚未就绪，翻译已暂停。".into());
+    }
     let client = crate::protocol_client::build_protocol_http_client(relay_proxy_cfg.as_ref(), 15)?;
     let url_qs = url::form_urlencoded::Serializer::new(String::new())
       .append_pair("client", "gtx")

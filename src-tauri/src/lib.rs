@@ -574,11 +574,12 @@ async fn prewarm_account(
   webview: tauri::Webview,
   provider_id: String,
   uuid: String,
+  action: Option<String>,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以预热账号".to_string());
   }
-  mgr.prewarm_account(&app, &provider_id, &uuid).await
+  mgr.prewarm_account(&app, &provider_id, &uuid, action.as_deref().unwrap_or("hover")).await
 }
 
 #[tauri::command]
@@ -1825,6 +1826,8 @@ async fn update_app_settings(
   auto_approve: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
   shared_ip_warning_enabled: Option<bool>,
+  muse_warm: Option<crate::storage::MuseWarmSettings>,
+  muse_privacy: Option<crate::storage::MusePrivacySettings>,
   max_warm_desktop_views: Option<u8>,
   idle_reclaim_mins: Option<u16>,
   silent_sync_interval_mins: Option<u16>,
@@ -1863,6 +1866,8 @@ async fn update_app_settings(
       auto_approve,
       isolate_same_proxy_keep_alive,
       shared_ip_warning_enabled,
+      muse_warm,
+      muse_privacy,
       max_warm_desktop_views,
       idle_reclaim_mins,
       silent_sync_interval_mins,
@@ -3902,6 +3907,20 @@ async fn reset_site_adapter_overrides(
 
 #[tauri::command]
 async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
+  // The desktop fork must never install upstream UI bundles into this build.
+  if cfg!(desktop) {
+    let version = app.package_info().version.to_string();
+    return Ok(UpdateCheckResult {
+      edition: "community".into(), current_version: version.clone(), latest_version: version,
+      has_update: false, release_notes: "Muse 独立开发版，使用手动更新。".into(),
+      pub_date: None, download_url: None, sha256: None, filename: None, size: None,
+      release_page_url: "https://github.com/CSC-DaDoo/multi-agent-account-manager/tree/muse-desktop".into(),
+      min_supported_version: None, min_version_enforce_at_ms: None, min_version_notice: None,
+      force_update_required: false, grace_update_required: false, hot_update_available: false,
+      hot_update_version: None, hot_update_notes: None, hot_update_changed_files: 0,
+      hot_update_total_files: 0, hot_update_changed_bytes: 0, active_hot_version: None,
+    });
+  }
   updater::check_for_updates(&app).await
 }
 
@@ -3910,11 +3929,13 @@ async fn download_and_install_update(
   app: AppHandle,
   request: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
+  if cfg!(desktop) { return Err("Muse 桌面版须手动更新".into()); }
   updater::download_and_install_update(&app, request).await
 }
 
 #[tauri::command]
 async fn apply_frontend_hot_update(app: AppHandle) -> Result<InstallUpdateOutcome, String> {
+  if cfg!(desktop) { return Err("Muse 桌面版未启用上游热更新".into()); }
   hot_update::apply_frontend_hot_update(&app).await
 }
 
@@ -4065,7 +4086,7 @@ fn resolve_default_app_data_dir() -> Option<std::path::PathBuf> {
   #[cfg(windows)]
   {
     return std::env::var_os("APPDATA")
-      .map(|appdata| std::path::PathBuf::from(appdata).join("com.ldjx.accountmanager"));
+      .map(|appdata| std::path::PathBuf::from(appdata).join("io.github.csc-dadoo.muse"));
   }
   #[cfg(all(not(target_os = "macos"), not(windows)))]
   {

@@ -271,7 +271,9 @@ pub fn build_protocol_http_client(
   let Some(upstream) = proxy_url else {
     return build_fresh_protocol_http_client(None, timeout_secs);
   };
-  if crate::proxy_bridge::is_dynamic_rotating_proxy(upstream) {
+  // A proxy URL alone does not identify a desktop account or a route revision.
+  // Keep connection reuse inside one operation until the cache has both keys.
+  if cfg!(desktop) || crate::proxy_bridge::is_dynamic_rotating_proxy(upstream) {
     return build_fresh_protocol_http_client(Some(upstream), timeout_secs);
   }
   let effective = crate::proxy_bridge::resolve_local_http_proxy(upstream)?;

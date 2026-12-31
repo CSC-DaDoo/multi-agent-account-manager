@@ -908,25 +908,25 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
   let mut list = vec![
     json!({
       "name": "diehao_list_accounts",
-      "description": "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
+      "description": "查询叠号中的 Muse 账号列表、在线状态、剩余额度与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
       "inputSchema": {
         "type": "object",
         "properties": {
-          "provider_id": { "type": "string", "description": "可选，按平台筛选（如 muse、hark、cue、xiaodou、dot、external）。" },
-          "only_online": { "type": "boolean", "description": "可选，为 true 时仅返回在线（未登出）账号。" }
+          "provider_id": { "type": "string", "enum": ["muse"], "description": "本版仅支持 Muse。未指定账号时只选择已登录的 Muse 账号。" },
+          "only_online": { "type": "boolean", "description": "可选，为 true 时仅返回已登录的 Muse 账号。" }
         }
       }
     }),
     json!({
       "name": "diehao_ask_account",
-      "description": "调用叠号中的指定 AI 账号（或按平台自动优选在线且额度充足的账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档）。",
+      "description": "调用叠号中的指定 Muse 账号（未指定时选择已登录的 Muse 账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档）。",
       "inputSchema": {
         "type": "object",
         "properties": {
           "prompt": { "type": "string", "description": "要发送给 AI 账号的提示词或任务描述。" },
           "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
-          "alias": { "type": "string", "description": "可选，按账号别名/昵称匹配。" },
-          "provider_id": { "type": "string", "description": "可选，指定平台（如 muse、hark、cue、xiaodou、dot、external）。未指定账号时自动选最优在线账号。" },
+          "alias": { "type": "string", "description": "精确匹配 Muse 账号别名，重名时请使用 account_uuid。" },
+          "provider_id": { "type": "string", "enum": ["muse"], "description": "本版仅支持 Muse。未指定账号时只选择已登录的 Muse 账号。" },
           "attachment_paths": {
             "type": "array",
             "items": { "type": "string" },
@@ -934,11 +934,12 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           },
           "include_history": {
             "type": "boolean",
-            "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆），外部无状态 Agent 默认开启。"
+            "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆）。"
           },
           "wait_timeout_secs": { "type": "number", "description": "可选，同步等待回复的超时秒数（默认 90，范围 5~600）。" }
         },
-        "required": ["prompt"]
+        "required": ["prompt"],
+        "additionalProperties": false
       }
     }),
     json!({
@@ -949,8 +950,8 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
         "properties": {
           "prompt": { "type": "string", "description": "任务提示词。" },
           "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
-          "alias": { "type": "string", "description": "可选，按账号别名匹配。" },
-          "provider_id": { "type": "string", "description": "可选，指定平台，自动选最优在线账号。" },
+          "alias": { "type": "string", "description": "精确匹配 Muse 账号别名，重名时请使用 account_uuid。" },
+          "provider_id": { "type": "string", "enum": ["muse"], "description": "本版仅支持 Muse。未指定账号时只选择已登录的 Muse 账号。" },
           "attachment_paths": {
             "type": "array",
             "items": { "type": "string" },
@@ -958,10 +959,11 @@ pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
           },
           "include_history": {
             "type": "boolean",
-            "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆），外部无状态 Agent 默认开启。"
+            "description": "可选，是否把本地近期聊天记录拼接到本次提示词中。传 false 原样直发 prompt；不传时 Muse 默认跟随叠号设置（默认关闭，使用 Muse 服务端自带会话记忆）。"
           }
         },
-        "required": ["prompt"]
+        "required": ["prompt"],
+        "additionalProperties": false
       }
     }),
     json!({
@@ -1056,22 +1058,6 @@ fn now_epoch_ms() -> u64 {
     .unwrap_or(0)
 }
 
-fn account_capabilities_for_provider(pid: &str) -> Vec<&'static str> {
-  match pid {
-    "muse" => vec!["text", "image_gen", "video_gen", "attachment"],
-    "hark" => vec!["text", "image_gen", "attachment"],
-    "cue" => vec!["text", "attachment"],
-    "xiaodou" => vec!["text", "image_gen", "attachment"],
-    "dot" => vec!["text", "image_gen", "attachment"],
-    "external" => vec!["text", "attachment"],
-    _ => vec!["text"],
-  }
-}
-
-fn supports_direct_chat_provider(pid: &str) -> bool {
-  matches!(pid, "muse" | "hark" | "cue" | "xiaodou" | "dot" | "external")
-}
-
 fn sanitize_account_for_mcp(acc: &AccountRecord, provider_name: &str) -> Value {
   let pid = acc.provider_id.as_str();
   let auth_state = match acc.auth_state {
@@ -1093,61 +1079,69 @@ fn sanitize_account_for_mcp(acc: &AccountRecord, provider_name: &str) -> Value {
     "quota_summary": quota_summary,
     "quota_percent": acc.quota_percent,
     "quota_detail": quota_detail,
-    "supports_direct_chat": supports_direct_chat_provider(pid),
-    "capabilities": account_capabilities_for_provider(pid),
+    "supports_direct_chat": acc.provider_id.is_muse(),
+    "capabilities": ["text", "image_gen", "video_gen", "attachment"],
   })
+}
+
+// A malformed explicit selector must never turn into automatic selection.
+fn mcp_selector<'a>(args: &'a Value, field: &str) -> Result<Option<&'a str>, String> {
+  let Some(value) = args.get(field) else { return Ok(None) };
+  value.as_str().map(str::trim).filter(|s| !s.is_empty())
+    .map(Some).ok_or_else(|| format!("{field} 必须为非空字符串"))
+}
+
+fn require_muse_provider(args: &Value) -> Result<(), String> {
+  if mcp_selector(args, "provider_id")?.is_some_and(|pid| !pid.eq_ignore_ascii_case("muse")) {
+    return Err("此版本仅支持 Muse 账号".to_string());
+  }
+  Ok(())
 }
 
 fn resolve_target_account<'a>(
   accounts: &'a [AccountRecord],
-  account_uuid: Option<&str>,
-  alias: Option<&str>,
-  provider_id: Option<&str>,
+  args: &Value,
+  exclude_key: Option<&crate::storage::AccountKey>,
 ) -> Result<&'a AccountRecord, String> {
-  if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
-    return accounts
-      .iter()
-      .find(|a| a.uuid == uid)
-      .ok_or_else(|| format!("未找到 UUID 为「{uid}」的账号"));
+  require_muse_provider(args)?;
+  let fields = args.as_object().ok_or_else(|| "账号参数应为对象".to_string())?;
+  if fields.keys().any(|key| !matches!(key.as_str(),
+    "provider_id" | "account_uuid" | "alias" | "prompt" | "attachment_paths"
+    | "include_history" | "wait_timeout_secs"
+  )) {
+    return Err("存在未知参数，请用 account_uuid 或 alias 指定 Muse 账号".to_string());
   }
-  if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
-    let lower = name.to_lowercase();
-    if let Some(acc) = accounts.iter().find(|a| {
-      a.alias.to_lowercase() == lower
-        && provider_id
-          .map(str::trim)
-          .filter(|p| !p.is_empty())
-          .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
-          .unwrap_or(true)
-    }) {
-      return Ok(acc);
+  let uid = mcp_selector(args, "account_uuid")?;
+  let alias = mcp_selector(args, "alias")?.map(str::to_lowercase);
+  let candidates = accounts.iter().filter(|a| a.provider_id.is_muse());
+  if uid.is_some() || alias.is_some() {
+    let mut matches = candidates.filter(|a| {
+      uid.is_none_or(|u| u == a.uuid)
+        && alias.as_deref().is_none_or(|name| a.alias.trim().to_lowercase() == name)
+    });
+    let target = matches.next().ok_or_else(|| "找不到与所给条件一致的 Muse 账号".to_string())?;
+    if matches.next().is_some() {
+      return Err("匹配多个 Muse 账号，请使用唯一 account_uuid".to_string());
     }
-    return accounts
-      .iter()
-      .find(|a| a.alias.to_lowercase().contains(&lower))
-      .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"));
+    if target.auth_state != AuthState::Authenticated {
+      return Err("指定 Muse 账号需要重新登录，未切换到其他账号".to_string());
+    }
+    if exclude_key.is_some_and(|ex| ex.provider_id == target.provider_id && ex.uuid == target.uuid) {
+      return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
+    }
+    return Ok(target);
   }
-  let mut candidates: Vec<&AccountRecord> = accounts
-    .iter()
-    .filter(|a| supports_direct_chat_provider(a.provider_id.as_str()))
-    .filter(|a| {
-      provider_id
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
-        .unwrap_or(true)
-    })
-    .filter(|a| a.auth_state != AuthState::LoggedOut)
-    .collect();
-  if candidates.is_empty() {
-    return Err("未找到可用的在线账号，请先在叠号中登录账号".to_string());
-  }
-  candidates.sort_by_key(|a| {
-    let online_rank = if a.auth_state == AuthState::Authenticated { 0u8 } else { 1u8 };
-    let used_pct = a.quota_percent.unwrap_or(50);
-    (online_rank, used_pct)
-  });
-  Ok(candidates[0])
+  candidates
+    .filter(|a| a.auth_state == AuthState::Authenticated)
+    .filter(|a| !exclude_key.is_some_and(|ex| ex.provider_id == a.provider_id && ex.uuid == a.uuid))
+    .min_by_key(|a| a.quota_percent.unwrap_or(50))
+    .ok_or_else(|| "没有可用的已登录 Muse 账号".to_string())
+}
+
+fn muse_group(group: &crate::storage::GroupChatRecord) -> bool {
+  !group.members.is_empty()
+    && group.members.iter().all(|m| m.provider_id.is_muse())
+    && group.commander.as_ref().is_none_or(|c| c.provider_id.is_muse())
 }
 
 fn load_local_attachments_for_mcp(
@@ -1220,6 +1214,20 @@ fn status_to_str(status: GroupReplyStatus) -> &'static str {
   }
 }
 
+// Keep public media links and local paths, but never return URL credentials or
+// signed download parameters as part of a tool result.
+fn public_media_url(raw: &str) -> &str {
+  let Ok(parsed) = url::Url::parse(raw) else { return "" };
+  if matches!(parsed.scheme(), "https" | "http")
+    && parsed.username().is_empty() && parsed.password().is_none()
+    && parsed.query().is_none() && parsed.fragment().is_none()
+  {
+    raw
+  } else {
+    ""
+  }
+}
+
 fn media_items_to_mcp_json(
   app: &AppHandle,
   media: &[crate::storage::GroupMediaAttachment],
@@ -1233,14 +1241,21 @@ fn media_items_to_mcp_json(
     .iter()
     .map(|m| {
       let local_abs = m.local_path.as_deref().and_then(|lp| {
-        let p = cache_dir.as_ref()?.join(lp);
-        p.exists().then(|| p.to_string_lossy().into_owned())
+        let root = cache_dir.as_ref()?;
+        let leaf = std::path::Path::new(lp);
+        if leaf.file_name()? != leaf.as_os_str() {
+          return None;
+        }
+        let p = root.join(leaf);
+        let canonical = p.canonicalize().ok()?;
+        (canonical.parent()? == root.canonicalize().ok()? && canonical.is_file())
+          .then(|| p.to_string_lossy().into_owned())
       });
       json!({
         "kind": m.kind,
         "name": m.name,
         "mime_type": m.mime_type,
-        "url": m.url,
+        "url": public_media_url(&m.url),
         "local_path": local_abs,
         "size_bytes": m.size_bytes,
       })
@@ -1297,14 +1312,14 @@ async fn snapshot_task_result(
         },
         "content": m.content,
         "media": media_items_to_mcp_json(app, &m.media),
-        "error": m.error,
+        "error": m.error.as_deref().map(crate::observability::sanitize_diagnostic_text),
       });
     }
     return json!({
       "task_id": rec.task_id,
       "kind": "direct",
       "done": false,
-      "status": "pending",
+      "status": "unknown",
       "account": {
         "provider_id": rec.provider_id,
         "account_uuid": rec.account_uuid,
@@ -1312,11 +1327,11 @@ async fn snapshot_task_result(
       },
       "content": "",
       "media": [],
-      "error": Value::Null,
+      "error": "未找到原始回复记录，请核实账号与远程任务，勿自动重新提交",
     });
   }
 
-  let group_opt = snap.group_chats.iter().find(|g| g.id == rec.group_id);
+  let group_opt = snap.group_chats.iter().find(|g| g.id == rec.group_id && muse_group(g));
   if let Some(g) = group_opt {
     let replies: Vec<&crate::storage::GroupChatMessage> = g
       .messages
@@ -1342,7 +1357,7 @@ async fn snapshot_task_result(
           "status": status_to_str(m.status),
           "content": m.content,
           "media": media_items_to_mcp_json(app, &m.media),
-          "error": m.error,
+          "error": m.error.as_deref().map(crate::observability::sanitize_diagnostic_text),
         })
       })
       .collect();
@@ -1384,16 +1399,12 @@ async fn execute_diehao_mcp_tool_with_exclude(
   match tool_name {
     "diehao_list_accounts" => {
       let snap = mgr.get_snapshot().await;
-      let provider_filter = args
-        .get("provider_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+      require_muse_provider(args)?;
       let only_online = args
         .get("only_online")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-      let mut items: Vec<Value> = snap
+      let items: Vec<Value> = snap
         .accounts
         .iter()
         .filter(|a| {
@@ -1401,12 +1412,8 @@ async fn execute_diehao_mcp_tool_with_exclude(
             .map(|ex| !(ex.provider_id == a.provider_id && ex.uuid == a.uuid))
             .unwrap_or(true)
         })
-        .filter(|a| {
-          provider_filter
-            .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
-            .unwrap_or(true)
-        })
-        .filter(|a| !only_online || a.auth_state != AuthState::LoggedOut)
+        .filter(|a| a.provider_id.is_muse())
+        .filter(|a| !only_online || a.auth_state == AuthState::Authenticated)
         .map(|a| {
           let pname = snap
             .providers
@@ -1417,47 +1424,6 @@ async fn execute_diehao_mcp_tool_with_exclude(
           sanitize_account_for_mcp(a, pname)
         })
         .collect();
-      let include_ext = provider_filter
-        .map(|p| {
-          p.eq_ignore_ascii_case("api")
-            || p.eq_ignore_ascii_case("cli")
-            || p.eq_ignore_ascii_case("external")
-        })
-        .unwrap_or(true);
-      if include_ext {
-        for ext in &snap.external_agents {
-          let ext_key = ext.account_key();
-          if crate::storage::is_local_brain_channel_key(&ext_key) {
-            continue;
-          }
-          if exclude_key.is_some_and(|ex| *ex == ext_key) {
-            continue;
-          }
-          let pid = ext_key.provider_id.as_str();
-          if let Some(pf) = provider_filter {
-            if !pf.eq_ignore_ascii_case("external") && !pid.eq_ignore_ascii_case(pf) {
-              continue;
-            }
-          }
-          let pname = if ext.kind == crate::storage::ExternalAgentKind::OpenaiApi {
-            "API"
-          } else {
-            "CLI"
-          };
-          items.push(json!({
-            "provider_id": pid,
-            "provider_name": pname,
-            "account_uuid": ext.id,
-            "alias": ext.name,
-            "auth_state": "logged_in",
-            "quota_summary": "",
-            "quota_percent": Value::Null,
-            "quota_detail": Value::Null,
-            "supports_direct_chat": true,
-            "capabilities": vec!["text", "attachment"],
-          }));
-        }
-      }
       Ok(json!({ "count": items.len(), "accounts": items }))
     }
     "diehao_ask_account" | "diehao_start_task" => {
@@ -1468,79 +1434,24 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
       let snap_before = mgr.get_snapshot().await;
-      let uid_arg = args.get("account_uuid").and_then(|v| v.as_str());
-      let alias_arg = args.get("alias").and_then(|v| v.as_str());
-      let pid_arg = args.get("provider_id").and_then(|v| v.as_str());
-      if uid_arg
-        .map(str::trim)
-        .is_some_and(|u| u == crate::storage::local_brain_channel_uuid())
-      {
-        return Err("不能递归调用内置大脑自身".to_string());
-      }
-      let (pid, target_uuid, target_alias) =
-        if let Some(ext) =
-          resolve_external_target_account(&snap_before.external_agents, uid_arg, alias_arg, pid_arg)
-        {
-          let ek = ext.account_key();
-          (ek.provider_id.as_str().to_string(), ext.id.clone(), ext.name.clone())
-        } else {
-          let acc = resolve_target_account(&snap_before.accounts, uid_arg, alias_arg, pid_arg)?;
-          let ak = crate::storage::AccountKey {
-            provider_id: acc.provider_id.clone(),
-            uuid: acc.uuid.clone(),
-          };
-          if crate::storage::is_local_brain_channel_key(&ak) {
-            return Err("不能递归调用内置大脑自身".to_string());
-          }
-          (acc.provider_id.as_str().to_string(), acc.uuid.clone(), acc.alias.clone())
-        };
-      if exclude_key.is_some_and(|ex| ex.provider_id.as_str() == pid && ex.uuid == target_uuid) {
-        return Err("不能递归调用当前正在执行内置大脑的账号".to_string());
-      }
+      let acc = resolve_target_account(&snap_before.accounts, args, exclude_key)?;
+      let pid = acc.provider_id.as_str().to_string();
+      let target_uuid = acc.uuid.clone();
+      let target_alias = acc.alias.clone();
       let attachments = load_local_attachments_for_mcp(args)?;
       let include_history = args.get("include_history").and_then(|v| v.as_bool());
-      let prev_ids: std::collections::HashSet<String> = snap_before
-        .cue_direct_chats
-        .iter()
-        .find(|c| {
-          c.provider_id
-            .as_ref()
-            .map(|p| p.as_str())
-            .unwrap_or("cue")
-            == pid
-            && c.account_uuid == target_uuid
-        })
-        .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
-        .unwrap_or_default();
-      let snap_after = Box::pin(mgr.send_direct_message_with_options(
+      // Bind the task to the ID allocated inside the send transaction. Never
+      // guess from the last reply, even when two requests arrive together.
+      let (_, assistant_msg_id) = Box::pin(mgr.send_direct_message_with_policy(
         app,
         &pid,
         &target_uuid,
         prompt,
         attachments,
         include_history,
+        false,
       ))
       .await?;
-      let assistant_msg_id = snap_after
-        .cue_direct_chats
-        .iter()
-        .find(|c| {
-          c.provider_id
-            .as_ref()
-            .map(|p| p.as_str())
-            .unwrap_or("cue")
-            == pid
-            && c.account_uuid == target_uuid
-        })
-        .and_then(|c| {
-          c.messages
-            .iter()
-            .rev()
-            .find(|m| m.role != "user" && !prev_ids.contains(&m.id))
-            .or_else(|| c.messages.iter().rev().find(|m| m.role != "user"))
-            .map(|m| m.id.clone())
-        })
-        .ok_or_else(|| "消息已提交但未找到回复消息记录".to_string())?;
       let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
       let rec = LocalMcpTaskRecord {
         task_id: task_id.clone(),
@@ -1576,6 +1487,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
       loop {
         let cur = snapshot_task_result(app, mgr, &rec).await;
         if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+          || cur.get("status").and_then(Value::as_str) == Some("unknown")
           || tokio::time::Instant::now() >= deadline
         {
           return Ok(cur);
@@ -1601,7 +1513,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .cloned()
         .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
       if sync_remote && rec.kind == "direct" && rec.provider_id == "muse" {
-        let _ = mgr
+        mgr
           .sync_muse_direct_task_from_remote(
             app,
             &crate::providers::ProviderId::muse(),
@@ -1609,7 +1521,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
             &rec.assistant_msg_id,
             None,
           )
-          .await;
+          .await?;
       }
       Ok(snapshot_task_result(app, mgr, &rec).await)
     }
@@ -1650,6 +1562,7 @@ async fn execute_diehao_mcp_tool_with_exclude(
       let groups: Vec<Value> = snap
         .group_chats
         .iter()
+        .filter(|g| muse_group(g))
         .map(|g| {
           let members: Vec<Value> = g
             .members
@@ -1660,13 +1573,6 @@ async fn execute_diehao_mcp_tool_with_exclude(
                 .iter()
                 .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
                 .map(|a| a.alias.clone())
-                .or_else(|| {
-                  snap
-                    .external_agents
-                    .iter()
-                    .find(|e| e.account_key() == *mk)
-                    .map(|e| e.name.clone())
-                })
                 .unwrap_or_else(|| mk.uuid.clone());
               json!({
                 "provider_id": mk.provider_id.as_str(),
@@ -1693,33 +1599,20 @@ async fn execute_diehao_mcp_tool_with_exclude(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "缺少必填参数 content".to_string())?;
       let snap = mgr.get_snapshot().await;
-      let gid_arg = args
-        .get("group_id")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-      let gname_arg = args
-        .get("group_name")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-      let group = if let Some(gid) = gid_arg {
-        snap
-          .group_chats
-          .iter()
-          .find(|g| g.id == gid)
-          .ok_or_else(|| format!("未找到群聊 ID「{gid}」"))?
-      } else if let Some(gname) = gname_arg {
-        let lower = gname.to_lowercase();
-        snap
-          .group_chats
-          .iter()
-          .find(|g| g.name.to_lowercase() == lower)
-          .or_else(|| snap.group_chats.iter().find(|g| g.name.to_lowercase().contains(&lower)))
-          .ok_or_else(|| format!("未找到名称匹配「{gname}」的群聊"))?
-      } else {
+      let gid = mcp_selector(args, "group_id")?;
+      let name = mcp_selector(args, "group_name")?.map(str::to_lowercase);
+      if gid.is_none() && name.is_none() {
         return Err("请至少提供 group_id 或 group_name".to_string());
-      };
+      }
+      let mut matches = snap.group_chats.iter().filter(|g| {
+        muse_group(g)
+          && gid.is_none_or(|id| id == g.id)
+          && name.as_deref().is_none_or(|n| n == g.name.trim().to_lowercase())
+      });
+      let group = matches.next().ok_or_else(|| "找不到匹配的纯 Muse 群聊".to_string())?;
+      if matches.next().is_some() {
+        return Err("匹配多个群聊，请提供唯一 group_id".to_string());
+      }
       let group_id = group.id.clone();
       let group_name = group.name.clone();
       let attachments = load_local_attachments_for_mcp(args)?;
@@ -1857,55 +1750,6 @@ async fn execute_diehao_mcp_tool_with_exclude(
     }
     other => Err(format!("未知的叠号 MCP 工具: {other}")),
   }
-}
-
-fn resolve_external_target_account<'a>(
-  externals: &'a [crate::storage::ExternalAgentRecord],
-  account_uuid: Option<&str>,
-  alias: Option<&str>,
-  provider_id: Option<&str>,
-) -> Option<&'a crate::storage::ExternalAgentRecord> {
-  let pf = provider_id.map(str::trim).filter(|s| !s.is_empty());
-  let matches_pf = |ext: &crate::storage::ExternalAgentRecord| -> bool {
-    match pf {
-      None => true,
-      Some(p) => {
-        p.eq_ignore_ascii_case("external")
-          || ext.account_key().provider_id.as_str().eq_ignore_ascii_case(p)
-      }
-    }
-  };
-  let eligible = |ext: &&crate::storage::ExternalAgentRecord| -> bool {
-    !crate::storage::is_local_brain_channel_key(&ext.account_key()) && matches_pf(ext)
-  };
-  if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
-    return externals
-      .iter()
-      .filter(eligible)
-      .find(|e| e.id == uid);
-  }
-  if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
-    let lower = name.to_lowercase();
-    return externals
-      .iter()
-      .filter(eligible)
-      .find(|e| e.name.to_lowercase() == lower)
-      .or_else(|| {
-        externals
-          .iter()
-          .filter(eligible)
-          .find(|e| e.name.to_lowercase().contains(&lower))
-      });
-  }
-  if let Some(p) = pf {
-    if p.eq_ignore_ascii_case("api")
-      || p.eq_ignore_ascii_case("cli")
-      || p.eq_ignore_ascii_case("external")
-    {
-      return externals.iter().filter(eligible).next();
-    }
-  }
-  None
 }
 
 fn shared_brain_task_map() -> &'static LocalMcpTaskMap {
@@ -2477,7 +2321,7 @@ async fn handle_local_mcp_http(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-              "content": [{ "type": "text", "text": err }],
+              "content": [{ "type": "text", "text": crate::observability::sanitize_diagnostic_text(&err) }],
               "isError": true
             }
           }),
@@ -2604,6 +2448,9 @@ mod tests {
 
   #[test]
   fn diehao_mcp_tools_list_and_account_sanitization() {
+    assert_eq!(public_media_url("https://cdn.example/media.mp4?sig=secret"), "");
+    assert_eq!(public_media_url("https://user:pass@cdn.example/media.mp4"), "");
+    assert_eq!(public_media_url("https://cdn.example/media.mp4"), "https://cdn.example/media.mp4");
     let tools = diehao_tools_to_mcp_list();
     assert_eq!(tools.len(), 13);
     for expected in [
@@ -2665,7 +2512,35 @@ mod tests {
     assert!(!raw.contains("secret-nonce"));
     assert_eq!(clean["account_uuid"], "u-123");
     assert_eq!(clean["auth_state"], "logged_in");
-  }
+
+    let mut duplicate = acc.clone();
+    duplicate.uuid = "u-456".into();
+    let mut other = acc.clone();
+    other.provider_id = crate::providers::ProviderId::hark();
+    other.uuid = "hark-id".into();
+    let mut offline = acc.clone();
+    offline.auth_state = AuthState::LoggedOut;
+    offline.uuid = "offline".into();
+    offline.alias = "下线".into();
+    let accounts = [other, offline, acc, duplicate];
+    let select = |args: Value| resolve_target_account(&accounts, &args, None).map(|a| a.uuid.clone());
+    for invalid in [
+      json!({"alias": "测试号"}),
+      json!({"alias": "测试"}),
+      json!({"account_uuid": "missing"}),
+      json!({"account_uuid": "hark-id"}),
+      json!({"account_uuid": "offline"}),
+      json!({"account_uuid": "u-456", "alias": "下线"}),
+      json!({"account_uuid": "u-123", "provider_id": "hark"}),
+      json!({"alias": " "}),
+      json!({"account_uuid": null}),
+      json!({"account_uuid": 1}),
+      json!({"accountUuid": "u-456"}),
+    ] {
+      assert!(select(invalid).is_err());
+    }
+    assert_eq!(select(json!({})).unwrap(), "u-123");
+    assert_eq!(select(json!({"account_uuid": "u-456", "alias": "测试号"})).unwrap(), "u-456");  }
 
   #[test]
   fn sanitize_mcp_input_schema_strips_dollar_schema_and_ensures_object() {

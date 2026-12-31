@@ -148,6 +148,11 @@ impl PoolRouteState {
     preferred_index: Option<Option<usize>>,
     dynamic_rotating: bool,
   ) {
+    // A generic pool refresh has no node identity. Let the account-specific
+    // reconciliation update pinned or suspended routes, never by array index.
+    if preferred_index.is_none() && (self.manual_pinned || self.proxies.is_empty()) {
+      return;
+    }
     let pool_changed = self.pool_id != pool_id;
     self.pool_id = pool_id.to_string();
     self.dynamic_rotating = dynamic_rotating;
@@ -2086,6 +2091,20 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn bulk_refresh_cannot_replace_or_reactivate_a_pinned_route() {
+    let original = url::Url::parse("http://127.0.0.1:9011").unwrap();
+    let other = url::Url::parse("http://127.0.0.1:9012").unwrap();
+    let mut route = PoolRouteState::new("a", "pool", vec![original.clone()], Some(0), false);
+    route.update_proxies(None, "pool", vec![other.clone()], None, true);
+    assert_eq!(route.proxies, vec![original.clone()]);
+    route.update_proxies(Some("a"), "pool", vec![], Some(None), false);
+    route.update_proxies(None, "pool", vec![other], None, true);
+    assert!(route.candidate_indices().is_empty());
+    route.update_proxies(Some("a"), "pool", vec![original], Some(Some(0)), false);
+    assert_eq!(route.candidate_indices(), vec![0]);
+  }
   use std::net::SocketAddr;
 
   async fn spawn_mock_socks5(require_auth: Option<(&'static str, &'static str)>) -> SocketAddr {

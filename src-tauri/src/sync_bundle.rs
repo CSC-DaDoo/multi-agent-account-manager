@@ -126,6 +126,8 @@ pub struct SyncAppConfigBundle {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+// Stop before rewriting a newer snapshot whose top-level sections we cannot round-trip.
+#[cfg_attr(desktop, serde(deny_unknown_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncBundlePayload {
   pub schema_version: u32,

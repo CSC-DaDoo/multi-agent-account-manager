@@ -33,12 +33,28 @@ const CREDS_CACHE_TTL: Duration = Duration::from_secs(240);
 const SERVICE_DAEMON: u64 = 0;
 const SERVICE_SENTINEL: u64 = 1;
 
-static MUSE_CREDS_CACHE: OnceLock<Mutex<HashMap<String, (MuseGatewayCreds, Instant)>>> = OnceLock::new();
 static MUSE_SUB_ACTION_ID: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-static MUSE_SIDE_CHAT_CACHE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 
-fn side_chat_cache() -> &'static Mutex<HashMap<String, String>> {
-  MUSE_SIDE_CHAT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+// A login owns its own cache. Removing the Arc from this map detaches any
+// outstanding request, so a late response cannot repopulate a newer login.
+#[derive(Default)]
+struct MuseLoginCache {
+  credentials: Mutex<Option<(String, MuseGatewayCreds, Instant)>>,
+  side_chats: Mutex<HashMap<String, String>>,
+  retired: std::sync::atomic::AtomicBool,
+}
+
+static MUSE_LOGINS: OnceLock<Mutex<HashMap<String, Arc<MuseLoginCache>>>> = OnceLock::new();
+
+fn muse_login_cache(account_uuid: Option<&str>) -> Arc<MuseLoginCache> {
+  let uuid = account_uuid.unwrap_or_default().trim().to_ascii_lowercase();
+  // Operations without an account identifier must not pool across accounts.
+  if !uuid.is_empty() {
+    if let Ok(mut logins) = MUSE_LOGINS.get_or_init(Default::default).lock() {
+      return logins.entry(uuid).or_default().clone();
+    }
+  }
+  Arc::default()
 }
 
 fn muse_history_path_with_limit(session_id: Option<&str>, limit: usize) -> String {
@@ -102,7 +118,7 @@ async fn ensure_side_chat_session(
   let clean_uuid = account_uuid.trim().to_ascii_lowercase();
   let clean_title = title.trim();
   let cache_key = format!("{clean_uuid}::{clean_title}");
-  if let Ok(map) = side_chat_cache().lock() {
+  if let Ok(map) = conn.login.side_chats.lock() {
     if let Some(sid) = map.get(&cache_key) {
       if !sid.is_empty() {
         return Ok(sid.clone());
@@ -133,7 +149,7 @@ async fn ensure_side_chat_session(
                 .is_some_and(|t| t.trim() == clean_title)
           }) {
             if let Some(sid) = extract_muse_session_id(found) {
-              if let Ok(mut map) = side_chat_cache().lock() {
+              if let Ok(mut map) = conn.login.side_chats.lock() {
                 map.insert(cache_key, sid.clone());
               }
               return Ok(sid);
@@ -193,7 +209,7 @@ async fn ensure_side_chat_session(
       .await;
   }
 
-  if let Ok(mut map) = side_chat_cache().lock() {
+  if let Ok(mut map) = conn.login.side_chats.lock() {
     map.insert(cache_key, sid.clone());
   }
   Ok(sid)
@@ -1125,27 +1141,18 @@ fn encrypt_noise_request(
 }
 
 pub fn invalidate_account_caches(account_uuid: &str) {
-  if let Some(cache) = MUSE_CREDS_CACHE.get() {
-    if let Ok(mut guard) = cache.lock() {
-      guard.clear();
-    }
-  }
-  let clean_uuid = account_uuid.trim().to_ascii_lowercase();
-  if !clean_uuid.is_empty() {
-    let prefix = format!("{clean_uuid}::");
-    if let Some(cache) = MUSE_SIDE_CHAT_CACHE.get() {
-      if let Ok(mut guard) = cache.lock() {
-        guard.retain(|k, _| !k.starts_with(&prefix));
+  let key = account_uuid.trim().to_ascii_lowercase();
+  if let Some(logins) = MUSE_LOGINS.get() {
+    if let Ok(mut guard) = logins.lock() {
+      if let Some(old) = guard.remove(&key) {
+        old.retired.store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(mut creds) = old.credentials.lock() {
+          *creds = None;
+        }
+        if let Ok(mut chats) = old.side_chats.lock() {
+          chats.clear();
+        }
       }
-    }
-  }
-}
-
-fn evict_muse_creds_cache(cookie_header: &str, proxy_url: Option<&url::Url>) {
-  let key = muse_creds_cache_key(cookie_header, proxy_url);
-  if let Some(cache) = MUSE_CREDS_CACHE.get() {
-    if let Ok(mut guard) = cache.lock() {
-      guard.remove(&key);
     }
   }
 }
@@ -1155,29 +1162,29 @@ async fn get_cached_or_fetch_creds(
   cookie_header: &str,
   proxy_url: Option<&url::Url>,
   force_refresh: bool,
+  cache: &MuseLoginCache,
 ) -> ProtocolOutcome<MuseGatewayCreds> {
+  let stale = || cache.retired.load(std::sync::atomic::Ordering::Acquire);
+  let cancelled = || ProtocolOutcome::FallbackWebView("Muse 登录已变更，请核实账号后重试".to_string());
   let key = muse_creds_cache_key(cookie_header, proxy_url);
-  let cache = MUSE_CREDS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-  if force_refresh {
-    if let Ok(mut guard) = cache.lock() {
-      guard.remove(&key);
+  if let Ok(mut guard) = cache.credentials.lock() {
+    if stale() {
+      return cancelled();
     }
-  } else if let Ok(mut guard) = cache.lock() {
-    if let Some((creds, exp)) = guard.get(&key) {
-      if Instant::now() < *exp {
+    if let Some((saved_key, creds, expires)) = guard.as_ref() {
+      if !force_refresh && saved_key == &key && Instant::now() < *expires {
         return ProtocolOutcome::Ok(creds.clone());
       }
-      guard.remove(&key);
     }
+    *guard = None;
   }
-
   match fetch_gateway_creds(client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(creds) => {
-      if let Ok(mut guard) = cache.lock() {
-        if guard.len() > 64 {
-          guard.clear();
+      if let Ok(mut guard) = cache.credentials.lock() {
+        if stale() {
+          return cancelled();
         }
-        guard.insert(key, (creds.clone(), Instant::now() + CREDS_CACHE_TTL));
+        *guard = Some((key, creds.clone(), Instant::now() + CREDS_CACHE_TTL));
       }
       ProtocolOutcome::Ok(creds)
     }
@@ -1210,6 +1217,7 @@ enum MuseStreamEvent {
 }
 
 struct MuseNoiseConn {
+  login: Arc<MuseLoginCache>,
   ws: WebSocketStream<MaybeTlsStream<TcpStream>>,
   transport: snow::StatelessTransportState,
   send_nonce: u64,
@@ -3116,7 +3124,7 @@ async fn connect_muse_noise(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  connect_muse_noise_with_refresh(client, proxy_url, cookie_header, false).await
+  connect_muse_noise_with_refresh(client, proxy_url, cookie_header, false, Arc::default()).await
 }
 
 async fn connect_muse_noise_with_refresh(
@@ -3124,13 +3132,14 @@ async fn connect_muse_noise_with_refresh(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   force_refresh_first: bool,
+  login: Arc<MuseLoginCache>,
 ) -> ProtocolOutcome<MuseNoiseConn> {
   let mut last_ws_err = None;
   for attempt in 0..3 {
     if attempt > 0 {
       tokio::time::sleep(Duration::from_millis(800)).await;
     }
-    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, force_refresh_first || attempt > 0).await {
+    let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, force_refresh_first || attempt > 0, &login).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => {
@@ -3286,6 +3295,7 @@ async fn connect_muse_noise_with_refresh(
     };
 
     return ProtocolOutcome::Ok(MuseNoiseConn {
+      login,
       ws,
       transport,
       send_nonce: 0,
@@ -5334,7 +5344,7 @@ async fn reconnect_and_resubscribe_muse(
       return false;
     };
     let ProtocolOutcome::Ok(mut fresh_conn) =
-      connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, true).await
+      connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, true, conn.login.clone()).await
     else {
       return false;
     };
@@ -8745,6 +8755,7 @@ pub async fn send_and_stream_reply(
     progress_tx,
     None,
     None,
+    None,
   )
   .await
 }
@@ -8757,6 +8768,7 @@ pub async fn send_and_stream_reply_with_auto_approve(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  account_uuid: Option<&str>,
 ) -> ProtocolOutcome<ProtocolReply> {
   send_and_stream_reply_in_session(
     proxy_url,
@@ -8767,6 +8779,7 @@ pub async fn send_and_stream_reply_with_auto_approve(
     progress_tx,
     auto_approve,
     checkpoint,
+    account_uuid,
   )
   .await
 }
@@ -8810,7 +8823,7 @@ pub async fn send_side_chat_prompt_with_title(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let mut conn = match connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, muse_login_cache(Some(account_uuid))).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -8836,7 +8849,7 @@ pub async fn send_side_chat_prompt_with_title(
     };
     if matches!(base_st, 404 | 410) {
       if attempt == 0 {
-        if let Ok(mut map) = side_chat_cache().lock() {
+        if let Ok(mut map) = conn.login.side_chats.lock() {
           map.remove(&cache_key);
         }
         continue;
@@ -8857,7 +8870,7 @@ pub async fn send_side_chat_prompt_with_title(
         if attempt == 0
           && (detail.contains("404") || detail.to_ascii_lowercase().contains("not found"))
         {
-          if let Ok(mut map) = side_chat_cache().lock() {
+          if let Ok(mut map) = conn.login.side_chats.lock() {
             map.remove(&cache_key);
           }
           continue;
@@ -9191,7 +9204,7 @@ pub async fn send_group_session_stream_reply_with_thread(
     Ok(c) => c,
     Err(e) => return (ProtocolOutcome::FallbackWebView(e), None),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let mut conn = match connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, muse_login_cache(Some(account_uuid))).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return (ProtocolOutcome::NeedsAuth(m), None),
     ProtocolOutcome::FallbackWebView(m) => return (ProtocolOutcome::FallbackWebView(m), None),
@@ -9216,7 +9229,7 @@ pub async fn send_group_session_stream_reply_with_thread(
         if let Some(cp) = checkpoint {
           let _ = cp(false).await;
         }
-        if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise(&client, proxy_url, cookie_header).await {
+        if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, conn.login.clone()).await {
           conn = fresh_conn;
         }
       }
@@ -9232,7 +9245,7 @@ pub async fn send_group_session_stream_reply_with_thread(
 
   for attempt in 0..2 {
     if attempt > 0 {
-      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise(&client, proxy_url, cookie_header).await {
+      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, conn.login.clone()).await {
         conn = fresh_conn;
       }
     }
@@ -9260,7 +9273,7 @@ pub async fn send_group_session_stream_reply_with_thread(
         if let Some(cp) = checkpoint {
           let _ = cp(false).await;
         }
-        if let Ok(mut map) = side_chat_cache().lock() {
+        if let Ok(mut map) = conn.login.side_chats.lock() {
           map.remove(&cache_key);
         }
         continue;
@@ -9291,7 +9304,7 @@ pub async fn send_side_chat_stream_reply(
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let mut conn = match connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, muse_login_cache(Some(account_uuid))).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -9303,7 +9316,7 @@ pub async fn send_side_chat_stream_reply(
 
   for attempt in 0..2 {
     if attempt > 0 {
-      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise(&client, proxy_url, cookie_header).await {
+      if let ProtocolOutcome::Ok(fresh_conn) = connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, conn.login.clone()).await {
         conn = fresh_conn;
       }
     }
@@ -9330,7 +9343,7 @@ pub async fn send_side_chat_stream_reply(
         if let Some(cp) = checkpoint {
           let _ = cp(false).await;
         }
-        if let Ok(mut map) = side_chat_cache().lock() {
+        if let Ok(mut map) = conn.login.side_chats.lock() {
           map.remove(&cache_key);
         }
         continue;
@@ -9350,6 +9363,7 @@ async fn send_and_stream_reply_in_session(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   auto_approve: Option<&MuseInlineAutoApprove<'_>>,
   checkpoint: Option<SubmissionCheckpoint<'_, bool>>,
+  account_uuid: Option<&str>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("缺少 Muse 登录 Cookie".to_string());
@@ -9359,7 +9373,7 @@ async fn send_and_stream_reply_in_session(
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
+  let mut conn = match connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, false, muse_login_cache(account_uuid)).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
@@ -9406,12 +9420,11 @@ async fn send_on_connected_muse(
 
   loop {
     if std::mem::take(&mut need_reconnect) {
-      evict_muse_creds_cache(cookie_header, proxy_url);
       let client = match build_protocol_http_client(proxy_url, 30) {
         Ok(c) => c,
         Err(e) => return ProtocolOutcome::FallbackWebView(e),
       };
-      match connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, true).await {
+      match connect_muse_noise_with_refresh(&client, proxy_url, cookie_header, true, conn.login.clone()).await {
         ProtocolOutcome::Ok(fresh_conn) => {
           *conn = fresh_conn;
         }
@@ -10832,7 +10845,7 @@ where
     Err(e) => return MuseStudioOutcome::FailedBeforeSubmit(e),
   };
   let mut conn =
-    match connect_muse_noise(&client, params.proxy_url.as_ref(), &params.cookie_header).await {
+    match connect_muse_noise_with_refresh(&client, params.proxy_url.as_ref(), &params.cookie_header, false, muse_login_cache(Some(&params.account_uuid))).await {
       ProtocolOutcome::Ok(c) => c,
       ProtocolOutcome::NeedsAuth(m) => return MuseStudioOutcome::NeedsAuth(m),
       ProtocolOutcome::FallbackWebView(m) => return MuseStudioOutcome::FailedBeforeSubmit(m),
@@ -11928,6 +11941,24 @@ pub(crate) async fn read_muse_space_html(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn invalidation_detaches_only_the_selected_login() {
+    let a = muse_login_cache(Some("muse-cache-test-a"));
+    let b = muse_login_cache(Some("muse-cache-test-b"));
+    b.side_chats.lock().unwrap().insert("note".into(), "keep".into());
+    invalidate_account_caches(" MUSE-CACHE-TEST-A ");
+    assert!(a.retired.load(std::sync::atomic::Ordering::Acquire));
+    a.side_chats.lock().unwrap().insert("note".into(), "too late".into());
+    let next_a = muse_login_cache(Some("muse-cache-test-a"));
+    assert!(!Arc::ptr_eq(&a, &next_a));
+    assert!(next_a.side_chats.lock().unwrap().is_empty());
+    assert!(Arc::ptr_eq(&b, &muse_login_cache(Some("muse-cache-test-b"))));
+    assert_eq!(b.side_chats.lock().unwrap()["note"], "keep");
+    assert!(!Arc::ptr_eq(&muse_login_cache(None), &muse_login_cache(None)));
+    invalidate_account_caches("muse-cache-test-a");
+    invalidate_account_caches("muse-cache-test-b");
+  }
 
   #[test]
   fn pb_codec_roundtrip_and_noise_pattern_valid() {

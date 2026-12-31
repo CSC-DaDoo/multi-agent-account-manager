@@ -761,7 +761,7 @@ pub fn format_account_proxy(proxy: &url::Url) -> String {
 
 #[cfg(windows)]
 pub const WINDOWS_DEFAULT_ACCOUNT_BROWSER_ARGS: &str =
-  "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection \
+  "--disable-features=msWebOOUI,msPdfOOUI \
    --disable-background-timer-throttling \
    --disable-renderer-backgrounding \
    --disable-backgrounding-occluded-windows \
@@ -2627,6 +2627,60 @@ pub async fn hydrate_macos13_webview_cookies(
   let _ = rx.await;
 }
 
+#[cfg(windows)]
+static MUSE_PRIVACY: std::sync::OnceLock<std::sync::RwLock<crate::storage::MusePrivacySettings>> =
+  std::sync::OnceLock::new();
+
+#[cfg(windows)]
+pub(crate) fn set_muse_privacy(prefs: &crate::storage::MusePrivacySettings) {
+  let lock = MUSE_PRIVACY.get_or_init(Default::default);
+  *lock.write().unwrap_or_else(|e| e.into_inner()) = prefs.clone();
+}
+
+// Never grant a site permission here. WebView2 handles origin-specific prompts in
+// the verified account profile unless the account has chosen to block the request.
+#[cfg(desktop)]
+pub(crate) fn muse_permission(uuid: &str, kind: tauri::webview::PermissionKind) -> tauri::webview::PermissionResponse {
+  use tauri::webview::PermissionResponse;
+  #[cfg(windows)]
+  {
+    use tauri::webview::PermissionKind;
+    let p = MUSE_PRIVACY.get_or_init(Default::default).read().unwrap_or_else(|e| e.into_inner());
+    match kind {
+      PermissionKind::Geolocation if !p.ask_location.iter().any(|s| s == uuid) => return PermissionResponse::Deny,
+      PermissionKind::Camera | PermissionKind::Microphone | PermissionKind::ClipboardRead | PermissionKind::Notifications
+        if p.block_capture.iter().any(|s| s == uuid) => return PermissionResponse::Deny,
+      _ => {}
+    }
+  }
+  #[cfg(not(windows))]
+  let _ = (uuid, kind);
+  PermissionResponse::Default
+}
+
+#[cfg(windows)]
+fn configure_tracking(core: &webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, uuid: Uuid) -> Result<(), String> {
+  use webview2_com::Microsoft::Web::WebView2::Win32::*;
+  use windows::core::Interface;
+  let strict = MUSE_PRIVACY.get_or_init(Default::default).read().unwrap_or_else(|e| e.into_inner())
+    .strict.contains(&uuid.to_string());
+  let requested = if strict {
+    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_STRICT
+  } else {
+    COREWEBVIEW2_TRACKING_PREVENTION_LEVEL_BALANCED
+  };
+  let profile = unsafe { core.cast::<ICoreWebView2_13>().and_then(|c| c.Profile()).and_then(|p| p.cast::<ICoreWebView2Profile3>()) }
+    .map_err(|_| "无法设置隐私等级，请更新 WebView2 运行时".to_string())?;
+  let mut actual = COREWEBVIEW2_TRACKING_PREVENTION_LEVEL::default();
+  unsafe {
+    profile.SetPreferredTrackingPreventionLevel(requested)
+      .and_then(|_| profile.PreferredTrackingPreventionLevel(&mut actual))
+      .map_err(|e| format!("网站跟踪防护设置失败，已暂停加载：{e}"))?;
+  }
+  if requested != actual { return Err("网站跟踪防护未按预期生效，已暂停加载".into()); }
+  Ok(())
+}
+
 #[cfg(desktop)]
 pub fn verify_desktop_profile_binding(
   webview: &tauri::Webview,
@@ -2721,7 +2775,7 @@ pub fn verify_desktop_profile_binding(
           let actual_norm = normalize_win_path(Path::new(&actual_str));
           let expected_norm = normalize_win_path(&expected_owned);
           if actual_norm == expected_norm {
-            Ok(())
+            configure_tracking(&core, expected_uuid)
           } else {
             Err(format!(
               "Windows WebView2 实际数据目录被系统配置覆盖（实际: {actual_str}），已阻止打开以防串号"
@@ -5931,9 +5985,9 @@ pub fn windows_manager_should_use_sw_render(base_dir: &std::path::Path) -> bool 
 #[cfg(windows)]
 pub fn windows_manager_webview_args(software_render: bool) -> String {
   if software_render {
-    "--disable-gpu --disable-gpu-compositing --disable-gpu-sandbox --disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+    "--disable-gpu --disable-gpu-compositing --disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion".to_string()
   } else {
-    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,CalculateNativeWinOcclusion".to_string()
+    "--disable-features=msWebOOUI,msPdfOOUI,CalculateNativeWinOcclusion".to_string()
   }
 }
 
@@ -7600,7 +7654,8 @@ mod tests {
     let url80 = parse_account_proxy("http://proxy.local:80").unwrap().unwrap();
     let args80 = windows_proxy_browser_args(&url80);
     assert!(args80.contains("--proxy-server=http://proxy.local:80"));
-    assert!(args80.contains("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"));
+    assert!(args80.contains("--disable-features=msWebOOUI,msPdfOOUI"));
+    assert!(!args80.contains("msSmartScreenProtection"));
     assert!(args80.contains("--autoplay-policy=no-user-gesture-required"));
 
     let ipv6 = parse_account_proxy("http://[::1]:7890").unwrap().unwrap();

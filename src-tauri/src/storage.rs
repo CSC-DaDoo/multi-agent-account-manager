@@ -775,9 +775,59 @@ fn default_muse_video_max_switches() -> u8 {
   3
 }
 
+/// Local desktop preferences. Do not propagate machine-specific pins to other devices.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MuseWarmSettings {
+  pub startup: bool,
+  pub hover: bool,
+  pub refill: bool,
+  pub keep_on_switch: bool,
+  pub idle_floor: u8,
+  pub pinned: Vec<String>,
+  pub paused: Vec<String>,
+}
+
+impl Default for MuseWarmSettings {
+  fn default() -> Self {
+    Self {
+      startup: false,
+      hover: false,
+      refill: false,
+      keep_on_switch: true,
+      idle_floor: 0,
+      pinned: Vec::new(),
+      paused: Vec::new(),
+    }
+  }
+}
+
+impl MuseWarmSettings {
+  pub fn normalize(&mut self) {
+    self.idle_floor = self.idle_floor.min(MAX_WARM_DESKTOP_VIEWS_LIMIT);
+    for ids in [&mut self.pinned, &mut self.paused] {
+      ids.retain(|id| uuid::Uuid::parse_str(id).is_ok());
+      ids.sort_unstable();
+      ids.dedup();
+    }
+  }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MusePrivacySettings {
+  pub strict: Vec<String>,
+  pub ask_location: Vec<String>,
+  pub block_capture: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+  #[serde(default)]
+  pub muse_privacy: MusePrivacySettings,
+  #[serde(default)]
+  pub muse_warm: MuseWarmSettings,
   #[serde(default = "default_true")]
   pub minimize_to_tray: bool,
   #[serde(default)]
@@ -877,6 +927,8 @@ impl Default for AppSettings {
       auto_approve: false,
       isolate_same_proxy_keep_alive: false,
       shared_ip_warning_enabled: true,
+      muse_warm: MuseWarmSettings::default(),
+      muse_privacy: MusePrivacySettings::default(),
       max_warm_desktop_views: default_max_warm_desktop_views(),
       idle_reclaim_mins: default_idle_reclaim_mins(),
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
@@ -2580,6 +2632,19 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
       .and_then(|v| v.as_bool())
     {
       settings.shared_ip_warning_enabled = shared_ip_warn;
+    }
+    if let Some(mut prefs) = settings_obj
+      .get("museWarm")
+      .or_else(|| settings_obj.get("muse_warm"))
+      .and_then(|v| serde_json::from_value::<MuseWarmSettings>(v.clone()).ok())
+    {
+      prefs.normalize();
+      settings.muse_warm = prefs;
+    }
+    if let Some(prefs) = settings_obj.get("musePrivacy").or_else(|| settings_obj.get("muse_privacy"))
+      .and_then(|v| serde_json::from_value::<MusePrivacySettings>(v.clone()).ok())
+    {
+      settings.muse_privacy = prefs;
     }
     if let Some(max_warm) = settings_obj
       .get("maxWarmDesktopViews")
@@ -4695,6 +4760,19 @@ mod tests {
     let (def_store, _) = migrate_from_value(empty_val).expect("migrate defaults");
     assert_eq!(def_store.settings.max_warm_desktop_views, super::DEFAULT_WARM_DESKTOP_VIEWS);
     assert_eq!(def_store.settings.idle_reclaim_mins, 30);
+    let defaults = def_store.settings.muse_warm;
+    assert!(!defaults.startup && !defaults.hover && !defaults.refill && defaults.keep_on_switch);
+    assert_eq!(defaults.idle_floor, 0);
+    let id = "732cac38-f2f1-4d86-a282-e69d03d06b12";
+    let (prefs_store, _) = migrate_from_value(json!({
+      "version": STORE_VERSION,
+      "accounts": [],
+      "settings": {"museWarm": {"hover": true, "idleFloor": 100, "paused": [id, id, "bad"]}}
+    })).expect("migrate warm settings");
+    let prefs = prefs_store.settings.muse_warm;
+    assert!(prefs.hover && prefs.keep_on_switch && !prefs.startup);
+    assert_eq!(prefs.idle_floor, super::MAX_WARM_DESKTOP_VIEWS_LIMIT);
+    assert_eq!(prefs.paused, vec![id.to_string()]);
 
     let low_val = json!({
       "version": STORE_VERSION,

@@ -53,6 +53,97 @@ fn direct_owner(id: &str, topic: Option<&str>) -> String {
   format!("direct:{id}:{}", topic.unwrap_or_default())
 }
 
+fn install_media_index(connection: &Connection, directory: &Path) -> DbResult<()> {
+  let initialized: bool = connection.query_row(
+    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='media_refs')",
+    [], |row| row.get(0),
+  )?;
+  connection.execute_batch(include_str!("media_refs.sql"))?;
+  if !initialized {
+    // Backfill the entire history, not just the last page loaded into memory.
+    connection.execute_batch("INSERT INTO media_refs SELECT * FROM message_media;")?;
+  }
+  let cache = directory.join("media_cache");
+  if cache.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+    if let Ok(entries) = fs::read_dir(cache) {
+      let mut insert = connection.prepare("INSERT OR IGNORE INTO media_files(name) VALUES(?1)")?;
+      for item in entries.flatten() {
+        if item.file_type().is_ok_and(|t| t.is_file()) {
+          if let Some(name) = item.file_name().to_str() { insert.execute([name])?; }
+        }
+      }
+    }
+  }
+  Ok(())
+}
+
+impl AccountStorage {
+  // Never create a database from maintenance. If the index isn't available
+  // (legacy mode, lock conflict, migration in progress), keep every file.
+  pub(crate) fn reclaim_media(directory: &Path, pressure_only: bool) -> Result<usize, String> {
+    Self::reclaim_media_inner(directory, pressure_only).map_err(|e| e.to_string())
+  }
+
+  fn reclaim_media_inner(directory: &Path, pressure_only: bool) -> DbResult<usize> {
+    let cache = directory.join("media_cache");
+    if !cache.symlink_metadata().is_ok_and(|m| m.is_dir() && !m.is_symlink()) {
+      return Ok(0);
+    }
+    let cache = cache.canonicalize()?;
+    if cache.parent() != Some(directory.canonicalize()?.as_path()) { return Ok(0); }
+    let mut count = 0usize;
+    let mut size = 0u64;
+    for entry in fs::read_dir(&cache)?.flatten() {
+      if let Ok(meta) = entry.metadata() {
+        if meta.is_file() {
+          count += 1;
+          size = size.saturating_add(meta.len());
+        }
+      }
+    }
+    if pressure_only && count <= 400 && size <= 1024 * 1024 * 1024 { return Ok(0); }
+    let mut connection = Connection::open_with_flags(directory.join("accounts.db"),
+      rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    connection.busy_timeout(std::time::Duration::from_millis(100))?;
+    // Hold an IMMEDIATE transaction through the unlink so an importer cannot
+    // add a new reference between the final count and the filesystem change.
+    let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let detached = {
+      let mut stmt = tx.prepare(
+        "SELECT name FROM media_files AS f WHERE known=1
+          AND NOT EXISTS(SELECT 1 FROM media_refs AS r WHERE r.name=f.name)
+          AND NOT EXISTS(SELECT 1 FROM groups WHERE instr(lower(payload),lower(f.name)) > 0)
+          AND NOT EXISTS(SELECT 1 FROM notes WHERE instr(lower(payload),lower(f.name)) > 0)"
+      )?;
+      let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+      rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut removed = 0;
+    for name in detached {
+      // The application creates flat UUID names. Exclude absolute paths,
+      // links, streams, legacy names and every user-selected export path.
+      let Some((stem, ext)) = name.split_once('.') else { continue };
+      if stem.len() != 32 || !stem.bytes().all(|c| c.is_ascii_hexdigit())
+        || ext.is_empty() || ext.len() > 16 || !ext.bytes().all(|c| c.is_ascii_alphanumeric())
+      { continue; }
+      let path = cache.join(&name);
+      match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && !meta.is_symlink() => {
+          if pressure_only && meta.modified().ok().and_then(|t| t.elapsed().ok())
+            .is_none_or(|age| age.as_secs() < 600) { continue; }
+          if fs::remove_file(&path).is_err() { continue; }
+          removed += 1;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        _ => continue,
+      }
+      tx.execute("DELETE FROM media_files WHERE name=?1", [&name])?;
+    }
+    tx.commit()?;
+    Ok(removed)
+  }
+}
+
 fn create_schema(connection: &Connection) -> DbResult<()> {
   for table in TABLES {
     connection.execute_batch(&format!(
@@ -507,6 +598,7 @@ impl Database {
       SCHEMA => Reader::load(&transaction, false)?,
       _ => return Err("数据库版本不兼容，请使用更新版本的叠号".into()),
     };
+    install_media_index(&transaction, directory)?;
     transaction.commit()?;
     connection.execute_batch("PRAGMA journal_mode=WAL;")?;
     if migrated {
@@ -906,6 +998,102 @@ mod tests {
       automation: Default::default(),
       muse_session_mode: None,
     }
+  }
+
+  #[test]
+  fn shared_media_survives_account_removal_and_cold_group_history() {
+    let dir = TempDir::new("media-shared");
+    let cache = dir.0.join("media_cache");
+    fs::create_dir_all(&cache).unwrap();
+    let shared = "11111111111141118111111111111111.png";
+    let private = "22222222222242228222222222222222.mp4";
+    let unknown = "33333333333343338333333333333333.jpg";
+    let export = dir.0.join(private);
+    fs::write(&export, b"user-video").unwrap();
+    for file in [shared, private, unknown] {
+      fs::write(cache.join(file), b"cache").unwrap();
+    }
+    let attachment = |name: &str| -> GroupMediaAttachment {
+      serde_json::from_value(serde_json::json!({
+        "kind": "image", "url": "", "localPath": name
+      })).unwrap()
+    };
+    let mut a = make_msg("a1", "user", "upload", GroupReplyStatus::Done);
+    a.media = vec![attachment(shared), attachment(private), attachment(&format!("../{private}"))];
+    let mut source = AccountsStoreFile::default();
+    source.cue_direct_chats.push(CueDirectChatRecord {
+      provider_id: Some(ProviderId::muse()), account_uuid: "a".into(),
+      thread_url: None, last_remote_event_id: None, active_topic_id: None, active_topic_title: None,
+      archived_topics: Vec::new(), messages: vec![a],
+    });
+    let mut group_messages = (0..GROUP_WINDOW+3).map(|id|
+      make_msg(&id.to_string(), "assistant", "preview", GroupReplyStatus::Done)
+    ).collect::<Vec<_>>();
+    group_messages[0].sender = Some(AccountKey { provider_id: ProviderId::muse(), uuid: "b".into() });
+    group_messages[0].media.push(attachment(shared));
+    source.group_chats.push(make_group("g", group_messages));
+    let legacy = dir.0.join("accounts.json");
+    save_store_atomic(&legacy, &source).unwrap();
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    assert!(storage.error().is_none());
+    assert!(store.group_chats[0].messages.iter().all(|m| m.media.is_empty()));
+    let connection = Connection::open(dir.0.join("accounts.db")).unwrap();
+    let count = |sql: &str| connection.query_row(sql, [], |r| r.get::<_, usize>(0)).unwrap();
+    assert_eq!(count("SELECT count(*) FROM media_refs WHERE account='muse:a'"), 3);
+    assert_eq!(count("SELECT count(*) FROM media_refs WHERE account='muse:b'"), 1);
+    assert_eq!(count("SELECT count(*) FROM media_files WHERE known=0"), 1);
+    store.cue_direct_chats.clear();
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(AccountStorage::reclaim_media(&dir.0, false).unwrap(), 1);
+    assert!(cache.join(shared).is_file());
+    assert!(!cache.join(private).exists());
+    assert_eq!(fs::read(&export).unwrap(), b"user-video");
+    drop(storage);
+    let (mut storage, mut store, _) = AccountStorage::open(&legacy);
+    store.group_chats.clear();
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    assert_eq!(AccountStorage::reclaim_media(&dir.0, false).unwrap(), 1);
+    assert!(!cache.join(shared).exists());
+    assert!(cache.join(unknown).is_file());
+    assert!(export.is_file());
+  }
+
+  #[test]
+  fn media_cleanup_ignores_unattributed_exports_under_cache_pressure() {
+    let dir = TempDir::new("media-pressure");
+    let cache = dir.0.join("media_cache");
+    fs::create_dir_all(&cache).unwrap();
+    let (storage, _, notice) = AccountStorage::open(&dir.0.join("accounts.json"));
+    assert!(notice.is_none());
+    // Simulate a legacy cache that exceeds the capacity target. Capacity
+    // alone may not turn an unknown file into an eligible deletion.
+    for n in 0..402 {
+      fs::write(cache.join(format!("{n:032x}.png")), b"pending").unwrap();
+    }
+    drop(storage);
+    let (_reopened, _, _) = AccountStorage::open(&dir.0.join("accounts.json"));
+    assert_eq!(AccountStorage::reclaim_media(&dir.0, true).unwrap(), 0);
+    assert_eq!(fs::read_dir(&cache).unwrap().count(), 402);
+  }
+
+  #[test]
+  fn media_index_tracks_streamed_changes_and_rejects_uncommitted_deletes() {
+    let dir = TempDir::new("media-updates");
+    let (mut storage, mut store, _) = AccountStorage::open(&dir.0.join("accounts.json"));
+    let mut msg = make_msg("m1", "assistant", "draft", GroupReplyStatus::Streaming);
+    msg.media.push(serde_json::from_value(serde_json::json!({
+      "kind":"video","localPath":"before.mp4","url":""
+    })).unwrap());
+    store.group_chats.push(make_group("g1", vec![msg]));
+    storage.save(&mut store, MessageWrites::All).unwrap();
+    store.group_chats[0].messages[0].media[0].local_path = Some("after.mp4".into());
+    storage.save(&mut store, MessageWrites::Only("m1")).unwrap();
+    let mut conn = Connection::open(dir.0.join("accounts.db")).unwrap();
+    let tx = conn.transaction().unwrap();
+    tx.execute("UPDATE messages SET payload='{}' WHERE id='m1'", []).unwrap();
+    assert_eq!(tx.query_row("SELECT count(*) FROM media_refs", [], |r| r.get::<_, usize>(0)).unwrap(), 0);
+    tx.rollback().unwrap();
+    assert_eq!(conn.query_row("SELECT name FROM media_refs", [], |r| r.get::<_, String>(0)).unwrap(), "after.mp4");
   }
 
   #[test]

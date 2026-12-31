@@ -1,3 +1,14 @@
+mod diagnostic_stderr;
+
+// Scope this to the modules below. A launcher may close its stderr pipe
+// while a background task is still running, and std::eprintln! would panic.
+macro_rules! eprintln {
+  () => { eprintln!("") };
+  ($($args:tt)+) => {
+    $crate::diagnostic_stderr::write_line(::std::io::stderr(), ::std::format_args!($($args)+))
+  };
+}
+
 mod agent_backend;
 #[cfg(desktop)]
 mod browser_bridge;

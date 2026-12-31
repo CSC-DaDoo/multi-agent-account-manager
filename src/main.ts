@@ -2740,7 +2740,11 @@ const ICON_PANEL_RIGHT_OPEN = `<svg width="15" height="15" viewBox="0 0 24 24" f
 const ICON_PANEL_RIGHT_CLOSE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><line x1="15" y1="3" x2="15" y2="21"/><polyline points="10 9 13 12 10 15"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-const PROJECT_GITHUB_URL = "https://github.com/ldjx7/multi-agent-account-manager";
+function projectGitHubUrl() {
+  return snapshot && !isMobilePlatform(snapshot.platform)
+    ? "https://github.com/CSC-DaDoo/multi-agent-account-manager/tree/muse-desktop"
+    : "https://github.com/ldjx7/multi-agent-account-manager";
+}
 const ICON_GITHUB = `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
@@ -4566,6 +4570,8 @@ function showInlineNotice(text: string): void {
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(text);
+  // A saved account with a blocked login page needs an explicit, readable next step.
+  if (text.startsWith("账号已添加，")) return;
   const delayMs = isErr ? 5000 : 2800;
   desktopNoticeTimer = window.setTimeout(() => {
     desktopNoticeTimer = undefined;
@@ -4597,7 +4603,7 @@ function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   const text = tBackend(rawText);
   const isErr = /失败|错误|异常|拒绝|无法|失效|超时|failed|error|denied|invalid|expired|timeout|forbidden/i.test(rawText);
   return `
-    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}" role="status" aria-live="polite">
+    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}${rawText.startsWith("账号已添加，") ? " account-saved" : ""}" role="status" aria-live="polite">
       <span class="wx-top-toast-dot" aria-hidden="true"></span>
       <span class="wx-top-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
       <button id="dismiss-notice-btn" class="wx-top-toast-close" type="button" title="${tHtml("关闭提示")}" aria-label="${tHtml("关闭提示")}">×</button>
@@ -12252,8 +12258,9 @@ function renderUpdateModal(): string {
         updateState.checking ? t("检查中...") : t("重新检查")
       }</button>`;
 
+  const manualDesktop = Boolean(snapshot && !isMobilePlatform(snapshot.platform) && !hasUpdate && res?.releasePageUrl);
   const pageBtn = res?.releasePageUrl
-    ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml("发布页")}</button>`
+    ? `<button id="update-open-page-btn" class="btn${manualDesktop ? " primary" : ""}" type="button">${manualDesktop ? tHtml("前往 GitHub 下载") : tHtml("发布页")}</button>`
     : "";
 
   return `
@@ -12266,7 +12273,7 @@ function renderUpdateModal(): string {
           ${res?.forceUpdateRequired ? "" : `<button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>`}
           <button id="update-github-btn" class="btn" type="button">GitHub</button>
           ${pageBtn}
-          ${primaryBtn}
+          ${manualDesktop ? "" : primaryBtn}
         </div>
       </div>
     </div>
@@ -19199,7 +19206,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_GITHUB}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">GitHub</span>
-              <span class="me-cell-sub">github.com/ldjx7/multi-agent-account-manager</span>
+              <span class="me-cell-sub">${escapeHtml(projectGitHubUrl().slice(8))}</span>
             </span>
             <span class="me-cell-arrow">›</span>
           </button>
@@ -25455,11 +25462,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#github-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: PROJECT_GITHUB_URL }).catch(() => {});
+    void invoke("open_external_url", { url: projectGitHubUrl() }).catch(() => {});
   });
 
   document.querySelector("#settings-github-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: PROJECT_GITHUB_URL }).catch(() => {});
+    void invoke("open_external_url", { url: projectGitHubUrl() }).catch(() => {});
   });
 
   document.querySelector("#settings-update-btn")?.addEventListener("click", async () => {
@@ -25473,7 +25480,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#update-github-btn")?.addEventListener("click", () => {
-    void invoke("open_external_url", { url: PROJECT_GITHUB_URL }).catch(() => {});
+    void invoke("open_external_url", { url: projectGitHubUrl() }).catch(() => {});
   });
 
   document.querySelector("#topbar-thanks-btn")?.addEventListener("click", () => {
@@ -37388,7 +37395,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else if (act === "cycle-theme") {
         cycleThemeMode();
       } else if (act === "open-github") {
-        await invoke("open_external_url", { url: PROJECT_GITHUB_URL }).catch(() => {});
+        await invoke("open_external_url", { url: projectGitHubUrl() }).catch(() => {});
       } else if (act && snapshot && !isMobilePlatform(snapshot.platform)) {
         const extCtx = buildDesktopExtensionContext(snapshot);
         for (const ext of getDesktopExtensions()) {

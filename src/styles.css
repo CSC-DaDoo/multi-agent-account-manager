@@ -11409,6 +11409,18 @@ button.group-round-chip {
   white-space: nowrap;
 }
 
+.wx-desktop > .wx-top-toast.account-saved {
+  height: auto;
+  max-width: min(540px, calc(100vw - 36px));
+  padding: 10px 14px;
+  border-radius: 12px;
+}
+.wx-top-toast.account-saved .wx-top-toast-text {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
 .wx-top-toast-close {
   width: 18px;
   height: 18px;

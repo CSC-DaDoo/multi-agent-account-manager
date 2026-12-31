@@ -1,0 +1,8 @@
+{
+  "identifier": "manager-confirmation",
+  "description": "Allow the local manager to display confirmation dialogs",
+  "local": true,
+  "platforms": ["windows", "macOS", "linux"],
+  "webviews": ["manager"],
+  "permissions": ["dialog:allow-message"]
+}

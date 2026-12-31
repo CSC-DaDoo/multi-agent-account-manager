@@ -44,4 +44,3 @@ export function warmRows(state: ManagerSnapshot, draft: MuseWarmSettings) {
     };
   });
 }
-

@@ -38,4 +38,3 @@ test("Codex config points to loopback and never contains a literal token", () =>
   assert.doesNotMatch(text, /Authorization|Bearer /);
   for (const port of [23, 99999, 1234.5, NaN, "1234"]) assert.throws(() => codexMcpToml(port));
 });
-

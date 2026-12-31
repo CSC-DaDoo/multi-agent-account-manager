@@ -1,0 +1,104 @@
+name: iOS unsigned IPA
+
+on:
+  push:
+    branches: [muse-desktop]
+    paths: ['.github/workflows/ios-unsigned.yml', 'scripts/build-ios-ipa.sh']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    if: github.ref == 'refs/heads/muse-desktop'
+    name: iPhone arm64 community build
+    runs-on: macos-15-intel
+    timeout-minutes: 70
+    env:
+      DIEHAO_EDITION: community
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+      HOMEBREW_NO_INSTALL_CLEANUP: '1'
+      IOS_ID: io.github.csc-dadoo.muse
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.25.x'
+          cache-dependency-path: src-tauri/mobile-sing-box/go.sum
+      - name: Set up iOS tools
+        run: |
+          set -euo pipefail
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-ios
+          command -v xcodegen || brew install xcodegen
+          command -v pod || brew install cocoapods
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcodegen --version
+          pod --version
+          npm ci
+      - name: Set a separate app ID for this build
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs'
+          const file = 'src-tauri/tauri.conf.json'
+          const config = JSON.parse(fs.readFileSync(file, 'utf8'))
+          config.identifier = process.env.IOS_ID
+          fs.writeFileSync(file, JSON.stringify(config, null, 2))
+          NODE
+      - name: Build community IPA without certificates
+        run: |
+          test ! -e src-tauri/src/extensions_local/mod.rs
+          bash scripts/build-ios-ipa.sh
+      - name: Verify device IPA and checksum
+        id: verify
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          cd src-tauri/target/ios
+          name="Muse-iOS-${version}-arm64-unsigned.ipa"
+          mv account-manager-ios-unsigned.ipa "$name"
+          unzip -tq "$name"
+          dest=$(mktemp -d)
+          unzip -q "$name" -d "$dest"
+          apps=("$dest"/Payload/*.app)
+          test "${#apps[@]}" -eq 1
+          app=${apps[0]}
+          info="$app/Info.plist"
+          plutil -lint "$info"
+          get() { /usr/libexec/PlistBuddy -c "Print :$1" "$info"; }
+          test "$(get CFBundleIdentifier)" = "$IOS_ID"
+          test "$(get CFBundleShortVersionString)" = "$version"
+          test "$(get CFBundleSupportedPlatforms:0)" = iPhoneOS
+          test ! -e "$app/embedded.mobileprovision"
+          test ! -d "$app/_CodeSignature"
+          exe="$app/$(get CFBundleExecutable)"
+          test -x "$exe"
+          lipo -verify_arch arm64 "$exe"
+          {
+            echo "### Unsigned IPA for iPhone"
+            echo "Bundle ID: $IOS_ID · iOS $(get MinimumOSVersion)+"
+            echo
+            shasum -a 256 "$name"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "file=$PWD/$name" >> "$GITHUB_OUTPUT"
+      - name: Upload the IPA without a ZIP wrapper
+        uses: actions/upload-artifact@v7
+        with:
+          path: ${{ steps.verify.outputs.file }}
+          if-no-files-found: error
+          archive: false
+          retention-days: 30

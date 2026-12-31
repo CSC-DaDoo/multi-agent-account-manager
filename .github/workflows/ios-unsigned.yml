@@ -87,7 +87,7 @@ jobs:
           test ! -d "$app/_CodeSignature"
           exe="$app/$(get CFBundleExecutable)"
           test -x "$exe"
-          lipo -verify_arch arm64 "$exe"
+          lipo "$exe" -verify_arch arm64
           {
             echo "### Unsigned IPA for iPhone"
             echo "Bundle ID: $IOS_ID · iOS $(get MinimumOSVersion)+"

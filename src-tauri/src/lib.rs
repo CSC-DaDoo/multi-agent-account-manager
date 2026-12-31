@@ -4001,9 +4001,9 @@ async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> 
     let version = app.package_info().version.to_string();
     return Ok(UpdateCheckResult {
       edition: "community".into(), current_version: version.clone(), latest_version: version,
-      has_update: false, release_notes: "Muse 独立开发版，使用手动更新。".into(),
+      has_update: false, release_notes: "Muse 桌面预览版 1，使用手动更新。请在 GitHub 发布页的 Assets 中下载对应平台的程序包。".into(),
       pub_date: None, download_url: None, sha256: None, filename: None, size: None,
-      release_page_url: "https://github.com/CSC-DaDoo/multi-agent-account-manager/tree/muse-desktop".into(),
+      release_page_url: "https://github.com/CSC-DaDoo/multi-agent-account-manager/releases".into(),
       min_supported_version: None, min_version_enforce_at_ms: None, min_version_notice: None,
       force_update_required: false, grace_update_required: false, hot_update_available: false,
       hot_update_version: None, hot_update_notes: None, hot_update_changed_files: 0,

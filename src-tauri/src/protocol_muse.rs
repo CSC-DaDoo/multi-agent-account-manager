@@ -4580,7 +4580,9 @@ async fn resolve_muse_media_candidates(
     if !state.seen_media_keys.insert(cand.dedup_key.clone()) {
       continue;
     }
-    if state.captured_candidates.len() < 24 {
+    if state.captured_candidates.len() < 24
+      && !state.captured_candidates.iter().any(|old| old.dedup_key == cand.dedup_key)
+    {
       state.captured_candidates.push(cand.clone());
     }
     if state.studio_no_thumb || state.media.len() >= 12 {
@@ -4712,6 +4714,10 @@ async fn resolve_muse_media_candidates(
               sync_blob_sha256: None,
             });
           }
+        } else if cand.kind == "video" {
+          // The renderer can announce the path before the file exists.
+          // Retry reading the artifact on a later poll, never the submission.
+          state.seen_media_keys.remove(&cand.dedup_key);
         }
       }
       MuseMediaSource::HttpUrl(url) => {
@@ -4899,8 +4905,37 @@ fn muse_history_turn<'a>(
 fn muse_studio_history_turn<'a>(hist_val: &'a Value, sent_node_id: &str) -> Vec<&'a Value> {
   let node = sent_node_id.trim();
   muse_history_turn_window(hist_val, node)
-    .map(|(_, window)| window)
+    .map(|(user, window)| window.into_iter().filter(|e| muse_turn_compatible(user, e)).collect())
     .unwrap_or_default()
+}
+
+// An asynchronous renderer may use a new execution ID, but never accept
+// an explicit reference to a different user turn or session.
+fn muse_turn_compatible(user: &Value, entry: &Value) -> bool {
+  !muse_field(user, "session_id").zip(muse_field(entry, "session_id")).is_some_and(|(a,b)| a != b)
+    && muse_field(entry, "reply_to_message_id").is_none_or(|id| muse_user_matches(user, id))
+}
+
+// Historical direct replies may lack the original client node ID. In that case
+// only an unambiguous full user message may identify the requested turn.
+fn muse_history_for_prompt<'a>(history: &'a Value, hint: &str) -> Option<Vec<&'a Value>> {
+  let hint = hint.trim();
+  if hint.is_empty() { return None; }
+  let entries = muse_history_entries_sorted(history);
+  let mut matches = entries.iter().copied().enumerate().filter(|(_, user)| {
+    history_entry_role(user) == "user" && [*user, user.get("payload").unwrap_or(user)].iter().any(|v| {
+      ["content", "display_text", "text", "items"].iter().any(|key|
+        v.get(*key).and_then(extract_muse_value_text).as_deref() == Some(hint))
+    })
+  });
+  let (index, user) = matches.next()?;
+  if matches.next().is_some() { return None; }
+  let turn: Vec<_> = entries[index + 1..].iter().copied()
+    .take_while(|e| history_entry_role(e) != "user")
+    .filter(|e| (history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation")
+      && muse_turn_compatible(user, e))
+    .collect();
+  (!turn.is_empty()).then_some(turn)
 }
 
 fn muse_studio_latest_history_turn<'a>(hist_val: &'a Value) -> Vec<&'a Value> {
@@ -5529,17 +5564,16 @@ async fn try_recover_muse_reply_from_history(
   let mut recovered_any = false;
   if let Ok((st, hist_val)) = hist_res {
     if (200..300).contains(&st) {
-      let mut entries = if let Some(base_seq) = state.baseline_history_seq {
-        muse_history_entries_after_seq(&hist_val, base_seq)
-      } else if has_node {
+      let mut entries = if has_node {
         muse_history_turn(&hist_val, &state.sent_node_id, Some(&state.seen_message_ids))
+      } else if let Some(base_seq) = state.baseline_history_seq {
+        muse_history_entries_after_seq(&hist_val, base_seq)
       } else {
         Vec::new()
       };
       if entries.is_empty() && state.baseline_history_seq.is_none() && has_seen {
         entries = muse_history_turn(&hist_val, "", Some(&state.seen_message_ids));
       }
-      collect_muse_widgets_from_value(&hist_val, &mut state.widgets);
       for entry in &entries {
         collect_muse_widgets_from_value(entry, &mut state.widgets);
       }
@@ -6012,6 +6046,39 @@ fn muse_effective_expected_media_kind(state: &MuseStreamState) -> Option<&str> {
     .or_else(|| muse_inferred_async_media_kind(state))
 }
 
+fn muse_missing_promised_video(state: &MuseStreamState) -> bool {
+  if state.studio_no_thumb || state.post_deny_resume
+    || state.media.iter().any(|m| m.kind == "video" && !m.url.trim().is_empty())
+    || muse_inferred_async_media_kind(state) != Some("video")
+  {
+    return false;
+  }
+  let text = state.reply_text.to_ascii_lowercase();
+  if classify_muse_video_limit(&text).is_some()
+    || ["请选择", "请确认", "需要确认", "请授权", "please confirm", "please select"]
+      .iter().any(|s| text.contains(s))
+  {
+    return false;
+  }
+  // A discussion of a finished clip ("成片") is not a rendering promise.
+  ["生成", "制作中", "正在制作", "渲染", "排队", "出片后", "做好后", "稍后发", "已开始",
+   "generating", "rendering", "queued", "will send", "once ready", "when it's ready"]
+    .iter().any(|s| text.contains(s))
+}
+
+fn muse_finish_stream(state: &mut MuseStreamState) -> ProtocolOutcome<ProtocolReply> {
+  if muse_missing_promised_video(state) {
+    return ProtocolOutcome::FallbackWebView(
+      "尚未取回本次视频，远端可能仍在生成。请稍后同步原任务，勿重复提交。".into(),
+    );
+  }
+  ProtocolOutcome::Ok(ProtocolReply {
+    text: std::mem::take(&mut state.reply_text),
+    media: state.media.take(),
+    thread_url: None,
+  })
+}
+
 fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
   let text = state.reply_text.trim();
   if !text.is_empty()
@@ -6027,6 +6094,9 @@ fn muse_awaiting_expected_media(state: &MuseStreamState) -> bool {
     return !muse_state_has_expected_media(state);
   }
   if let Some(inferred) = muse_inferred_async_media_kind(state) {
+    if inferred == "video" {
+      return muse_missing_promised_video(state);
+    }
     if state.saw_message_done
       && state.active_subagent_count == 0
       && !is_muse_waiting_activity(&state.last_activity_code)
@@ -6589,7 +6659,12 @@ async fn process_muse_event_line(
       (Some(expected), Some(actual)) => expected == actual,
       _ => true,
     };
-    let allow_async_followup = ev_session_matches
+    if !ev_session_matches {
+      return None;
+    }
+    // For a regular conversation, accept a changed execution only via
+    // history scoped to our user turn. Studio has its own isolated session.
+    let allow_async_followup = state.studio_no_thumb
       && muse_awaiting_expected_media(state)
       && (ev_low.starts_with("delta.") || ev_low == "message.assistant");
     if !allow_async_followup
@@ -7754,11 +7829,7 @@ async fn stream_muse_reply_core_ext(
             state.media.len()
           );
           return (
-            ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text.clone(),
-              media: state.media.take(),
-              thread_url: None,
-            }),
+            muse_finish_stream(&mut state),
             state.captured_candidates,
           );
         }
@@ -7974,11 +8045,7 @@ async fn stream_muse_reply_core_ext(
           if muse_state_has_output(&state) {
             finalize_muse_reply_media(conn, proxy_url, cookie_header, &mut state).await;
             return (
-              ProtocolOutcome::Ok(ProtocolReply {
-                text: state.reply_text.clone(),
-                media: state.media.take(),
-                thread_url: None,
-              }),
+              muse_finish_stream(&mut state),
               state.captured_candidates,
             );
           }
@@ -8043,11 +8110,7 @@ async fn stream_muse_reply_core_ext(
             state.media.len()
           );
           return (
-            ProtocolOutcome::Ok(ProtocolReply {
-              text: state.reply_text.clone(),
-              media: state.media.take(),
-              thread_url: None,
-            }),
+            muse_finish_stream(&mut state),
             state.captured_candidates,
           );
         }
@@ -8097,11 +8160,7 @@ async fn stream_muse_reply_core_ext(
                 state.media.len()
               );
               return (
-                ProtocolOutcome::Ok(ProtocolReply {
-                  text: state.reply_text,
-                  media: state.media.take(),
-                  thread_url: None,
-                }),
+                muse_finish_stream(&mut state),
                 state.captured_candidates,
               );
             }
@@ -8511,11 +8570,7 @@ async fn stream_muse_reply_core_ext(
       state.media.len()
     );
     (
-      ProtocolOutcome::Ok(ProtocolReply {
-        text: state.reply_text.clone(),
-        media: state.media.take(),
-        thread_url: None,
-      }),
+      muse_finish_stream(&mut state),
       state.captured_candidates,
     )
   } else if state.post_deny_resume {
@@ -9638,7 +9693,7 @@ pub async fn fetch_latest_muse_history_reply(
   };
 
   let clean_sid = session_id.map(str::trim).filter(|s| !s.is_empty());
-  let hist_path = muse_history_path_with_limit(clean_sid, 20);
+  let hist_path = muse_history_path_with_limit(clean_sid, 60);
   let (st, hist_val) = match conn
     .unary_json(SERVICE_DAEMON, "GET", &hist_path, &[], Duration::from_secs(12))
     .await
@@ -9653,58 +9708,22 @@ pub async fn fetch_latest_muse_history_reply(
     return ProtocolOutcome::FallbackWebView(format!("拉取 Muse 历史记录返回 HTTP {st}"));
   }
 
-  let all_entries = muse_history_entries_sorted(&hist_val);
-  let clean_hint = prompt_hint.map(str::trim).filter(|s| !s.is_empty());
-  let hint_prefix: String = clean_hint
-    .map(|h| h.chars().take(48).collect())
-    .unwrap_or_default();
-
-  let mut chosen_user_idx: Option<usize> = None;
-  if !hint_prefix.is_empty() {
-    for (idx, entry) in all_entries.iter().enumerate().rev() {
-      if history_entry_role(entry) == "user" {
-        let user_txt = extract_muse_reply_text_from_entries(&[*entry]);
-        if user_txt.contains(&hint_prefix) || hint_prefix.contains(user_txt.trim()) {
-          chosen_user_idx = Some(idx);
-          break;
-        }
-      }
-    }
-  }
-  if chosen_user_idx.is_none() {
-    chosen_user_idx = all_entries
-      .iter()
-      .enumerate()
-      .rev()
-      .find(|(_, e)| history_entry_role(e) == "user")
-      .map(|(i, _)| i);
-  }
-
-  let turn_entries: Vec<&Value> = match chosen_user_idx {
-    Some(ui) => all_entries[ui + 1..]
-      .iter()
-      .copied()
-      .filter(|e| {
-        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
-      })
-      .collect(),
-    None => all_entries
-      .iter()
-      .copied()
-      .filter(|e| {
-        history_entry_role(e) == "assistant" || muse_event_name(e) == "delta.presentation"
-      })
-      .collect(),
+  let hint = prompt_hint.unwrap_or_default().trim();
+  let Some(turn_entries) = muse_history_for_prompt(&hist_val, hint) else {
+    return ProtocolOutcome::FallbackWebView(
+      "未能唯一匹配原任务，未采用其他轮次的回复。请到网页核对原任务，勿重复提交。".into(),
+    );
   };
+  let (reply_text, cands) = collect_studio_candidates_and_text_from_entries(turn_entries);
 
   let now = Instant::now();
   let mut state = MuseStreamState {
-    reply_text: extract_muse_reply_text_from_entries(&turn_entries),
+    reply_text,
     media: MuseTempMediaVec::new(),
     seen_media_keys: HashSet::new(),
     captured_candidates: Vec::new(),
     widgets: HashMap::new(),
-    prompt_hint: clean_hint.unwrap_or_default().to_string(),
+    prompt_hint: hint.to_string(),
     studio_no_thumb: false,
     expected_media_kind: None,
     sent_node_id: String::new(),
@@ -9740,17 +9759,15 @@ pub async fn fetch_latest_muse_history_reply(
     last_foreign_activity_at: None,
     saw_any_event: false,
   };
-  let cands = extract_muse_media_from_entries(&turn_entries);
-  if !cands.is_empty() {
-    resolve_muse_media_candidates(&mut conn, proxy_url, cookie_header, cands, &mut state).await;
+  // This is already the scoped history response. Re-fetching the latest
+  // turn here could mix another request's media into this task.
+  resolve_muse_media_candidates(&mut conn, proxy_url, cookie_header, cands, &mut state).await;
+  state.reply_text = strip_muse_sandbox_markdown_placeholders(&state.reply_text);
+  let outcome = muse_finish_stream(&mut state);
+  match clean_sid {
+    Some(sid) => attach_muse_thread_url(outcome, sid),
+    None => outcome,
   }
-  finalize_muse_reply_media(&mut conn, proxy_url, cookie_header, &mut state).await;
-
-  ProtocolOutcome::Ok(ProtocolReply {
-    text: state.reply_text,
-    media: state.media.take(),
-    thread_url: clean_sid.map(format_muse_session_thread_url),
-  })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12846,6 +12863,58 @@ mod tests {
       cur_bubble_text: String::new(),
       last_foreign_activity_at: None,
       saw_any_event: false,
+    }
+  }
+
+  #[test]
+  fn direct_history_requires_unique_full_user_prompt_and_stays_in_its_turn() {
+    let prompt = format!("{}A", "相同前缀".repeat(20));
+    let other = format!("{}B", "相同前缀".repeat(20));
+    let mut hist = serde_json::json!({"messages":[
+      {"seq":6,"role":"assistant","content":"[video:video/mp4 workspace/output/other.mp4]"},
+      {"seq":5,"role":"user","content":other},
+      {"seq":4,"role":"assistant","reply_to_message_id":"foreign","content":"其他任务"},
+      {"seq":3,"role":"assistant","session_id":"other","content":"其他会话"},
+      {"seq":2,"role":"assistant","reply_to_message_id":"u1","content":"本轮回复"},
+      {"seq":1,"event":"message.user","payload":{"session_id":"s","message_id":"u1",
+        "content":[{"type":"text","text":prompt}]}}
+    ]});
+    let turn = muse_history_for_prompt(&hist, &prompt).unwrap();
+    assert_eq!(extract_muse_reply_text_from_entries(&turn), "本轮回复");
+    assert!(extract_muse_media_from_entries(&turn).is_empty());
+    assert!(muse_history_for_prompt(&hist, "相同前缀").is_none());
+    assert!(muse_history_for_prompt(&hist, "").is_none());
+    assert!(muse_history_for_prompt(&hist, "未出现过").is_none());
+    hist["messages"][1]["content"] = serde_json::json!(prompt);
+    assert!(muse_history_for_prompt(&hist, &prompt).is_none());
+  }
+
+  #[test]
+  fn direct_video_waits_beyond_quiet_window_until_an_attachment_arrives() {
+    let mut state = dummy_stream_state("好的，正在生成视频", "请生成一段视频");
+    state.last_meaningful_event_at = Instant::now() - Duration::from_secs(13);
+    state.captured_candidates = collect_muse_bracket_media_tags("[video:video/mp4 workspace/output/x.mp4]");
+    assert!(!state.captured_candidates.is_empty());
+    assert!(muse_awaiting_expected_media(&state));
+    assert!(!muse_can_arm_settle(&state));
+    assert!(matches!(muse_finish_stream(&mut state),
+      ProtocolOutcome::FallbackWebView(msg) if msg.contains("勿重复提交")));
+    state.media.push(GroupMediaAttachment {
+      kind: "video".into(), url: "https://example.invalid/x.mp4".into(),
+      mime_type: Some("video/mp4".into()), name: None, local_path: None,
+      text_preview: None, size_bytes: None, sync_blob_sha256: None,
+    });
+    assert!(muse_can_arm_settle(&state));
+    assert!(matches!(muse_finish_stream(&mut state), ProtocolOutcome::Ok(r) if r.media.len() == 1));
+  }
+
+  #[test]
+  fn ordinary_or_blocked_video_replies_do_not_wait_for_a_renderer() {
+    for text in ["普通文本", "这部视频成片的色彩很自然。", "无法生成视频，抱歉",
+      "需要我直接生成视频吗？", "正在生成视频，请确认授权", "正在生成视频 [[muse_options]]",
+      "生成视频失败", "不要生成视频"] {
+      let state = dummy_stream_state(text, "请生成一段视频");
+      assert!(muse_can_arm_settle(&state), "{text}");
     }
   }
 

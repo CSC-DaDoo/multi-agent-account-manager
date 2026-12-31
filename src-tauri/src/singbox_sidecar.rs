@@ -3675,36 +3675,41 @@ mod desktop_runtime {
       }
     }
 
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_triple = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-      "aarch64-apple-darwin"
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-      "x86_64-apple-darwin"
-    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
-      "x86_64-pc-windows-msvc"
-    } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
-      "aarch64-pc-windows-msvc"
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-      "x86_64-unknown-linux-gnu"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-      "aarch64-unknown-linux-gnu"
-    } else {
-      ""
-    };
-    if !target_triple.is_empty() {
-      let dev_name = if cfg!(windows) {
-        format!("sing-box-{target_triple}.exe")
+    // Keep the checkout location out of distributable binaries. The portable
+    // release always tries the companion executable next to the app first.
+    #[cfg(debug_assertions)]
+    {
+      let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+      let target_triple = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+      } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+      } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        "x86_64-pc-windows-msvc"
+      } else if cfg!(all(target_os = "windows", target_arch = "aarch64")) {
+        "aarch64-pc-windows-msvc"
+      } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+      } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
       } else {
-        format!("sing-box-{target_triple}")
+        ""
       };
-      let dev_path = manifest_dir.join("binaries").join(&dev_name);
-      if dev_path.is_file() {
-        return Ok(dev_path);
+      if !target_triple.is_empty() {
+        let dev_name = if cfg!(windows) {
+          format!("sing-box-{target_triple}.exe")
+        } else {
+          format!("sing-box-{target_triple}")
+        };
+        let dev_path = manifest_dir.join("binaries").join(&dev_name);
+        if dev_path.is_file() {
+          return Ok(dev_path);
+        }
       }
     }
 
-    if which_in_path(exe_name).is_some() {
-      return Ok(PathBuf::from(exe_name));
+    if let Some(executable) = which_in_path(exe_name) {
+      return Ok(executable);
     }
 
     Err("未找到内置 sing-box 核心可执行文件，请检查安装完整性或运行 scripts/fetch-sing-box.mjs".to_string())

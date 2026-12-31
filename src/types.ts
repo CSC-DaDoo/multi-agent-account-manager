@@ -938,9 +938,11 @@ export interface ManagerSnapshot {
   activeAccount: AccountKey | null;
   switchingAccount: AccountKey | null;
   warmAccounts: AccountKey[];
-  museWarmViews?: Array<{ uuid: string; lastUsedMs: number; suspended: boolean; protected: boolean; ready: boolean }>;
+  museWaiters?: Array<[string, string]>;
+  museWarmViews?: Array<{ instance?: number; reason?: string; task?: string; webTask?: string; canForce?: boolean; uuid: string; lastUsedMs: number; suspended: boolean; protected: boolean; ready: boolean }>;
   lastCommitted: AccountKey | null;
   pendingCleanup: AccountKey[];
+  cleanupErrors?: Array<[AccountKey, string]>;
   conflicts: ConflictItem[];
   notice: string | null;
   modalActive: boolean;

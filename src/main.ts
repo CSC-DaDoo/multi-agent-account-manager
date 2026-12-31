@@ -1,5 +1,6 @@
 /// <reference types="vite/client" />
 import { invoke } from "@tauri-apps/api/core";
+import { poolIssue, poolReview, accountLabel as poolAccountLabel, reviewText, restorePin } from "./musePool";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tBackend, tHtml } from "./i18n";
 import { renderStreamingMarkdownBlocks } from "./features/groupChat/streamMarkdown";
@@ -62,7 +63,10 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import type { MuseWarmSettings, MusePrivacySettings } from "./types";
-import { warmDraft, codexMcpToml, warmRows } from "./museDesktop";
+import { MuseRouteChecks, PoolChecks, accountConnection, exitProbeNotice } from "./museRoute";
+import { SiteReports, siteGroups, trackingTitle, type PermissionChange, type SiteReport } from "./museSite";
+import { networkEdited, reviewRouteTasks } from "./museNetworkChange";
+import { warmDraft, codexMcpToml, warmRows, warmSummary, cleanupRows, museRemovalScope } from "./museDesktop";
 import { getAgentPluginsBridge } from "./extensions/plugin_bridge";
 const pluginsBridge = getAgentPluginsBridge();
 import {
@@ -333,6 +337,7 @@ type AccountDraft = {
   proxyRotating?: boolean;
   proxyTestResult?: ProxyTestResult | null;
   proxyTestStage?: ProxyTestStageState | null;
+  probeAt?: number;
   confirmClear?: boolean;
   forceClear?: boolean;
   lightweightChat?: boolean;
@@ -583,7 +588,8 @@ function resolveAccountPoolSummary(
 ): { poolName: string; pinnedNodeName: string | null } | null {
   if (!acc.proxyPoolId) return null;
   const pool = (snapshot.proxyPools ?? []).find((pl) => pl.id === acc.proxyPoolId);
-  if (!pool) return null;
+  const issue = poolIssue(acc, snapshot.proxyPools ?? []);
+  if (issue || !pool) return {poolName: pool?.name || "代理池缺失", pinnedNodeName: "待处理 · " + issue};
   return {
     poolName: pool.name,
     pinnedNodeName: resolvePoolNodeDisplayName(pool, acc.proxyPoolNodeId),
@@ -1058,6 +1064,8 @@ type ModalMode =
     }
   | {
       kind: "media-preview";
+      providerId?: string;
+      accountUuid?: string;
       mediaKind: "image" | "video" | "audio" | "document" | "file";
       url: string;
       localPath?: string | null;
@@ -1311,10 +1319,18 @@ function computeMediaImgDisplaySize(
   };
 }
 
+const remoteMediaPrefix = "account-media:";
+function previewMediaKey(url: string, providerId?: string | null, accountUuid?: string | null): string {
+  if (!/^https?:/i.test(url.trim())) return "";
+  return remoteMediaPrefix + JSON.stringify({ url, providerId: providerId ?? "", accountUuid: accountUuid ?? "" });
+}
 function fetchCachedMediaPayload(cacheFile: string): Promise<CachedMediaPayload> {
   const existing = mediaLoadingPromises.get(cacheFile);
   if (existing) return existing;
-  const p = invoke<CachedMediaPayload>("load_cached_media", { cacheFile }).finally(() => {
+  const request = cacheFile.startsWith(remoteMediaPrefix)
+    ? invoke<CachedMediaPayload>("preview_account_media", JSON.parse(cacheFile.slice(remoteMediaPrefix.length)))
+    : invoke<CachedMediaPayload>("load_cached_media", { cacheFile });
+  const p = request.finally(() => {
     mediaLoadingPromises.delete(cacheFile);
   });
   mediaLoadingPromises.set(cacheFile, p);
@@ -1470,13 +1486,13 @@ function setPdfPreviewCached(
   }
 }
 
-async function getOrCreateMediaBlobUrl(cacheFile: string): Promise<string> {
+async function getOrCreateMediaBlobUrl(cacheFile: string, existingPayload?: CachedMediaPayload): Promise<string> {
   const cached = mediaObjectUrlCache.get(cacheFile);
   if (cached) {
     setMediaObjectUrlCached(cacheFile, cached);
     return cached;
   }
-  const payload = await fetchCachedMediaPayload(cacheFile);
+  const payload = existingPayload ?? await fetchCachedMediaPayload(cacheFile);
   const binStr = atob(payload.dataBase64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i += 1) {
@@ -1519,7 +1535,8 @@ function pumpMediaHydrateQueue(): void {
         }
       })
       .catch((err) => {
-        console.warn("[media-cache] hydrate failed:", cacheFile, err);
+        el.title = String(err);
+        console.warn("[media-cache] hydrate failed:", err);
       })
       .finally(() => {
         mediaHydrateActive = Math.max(0, mediaHydrateActive - 1);
@@ -1961,8 +1978,10 @@ function renderMessageMediaHtml(
           ? `<button class="${cls}" type="button" data-media-attach-group="${escapeHtml(ctx!.groupId!)}" data-media-attach-cache="${safeCache}" data-media-attach-abs="${escapeHtml(rawAbs)}" data-media-attach-name="${safeName}" data-media-attach-mime="${safeMime}" data-media-attach-size="${m.sizeBytes ?? 0}">${tHtml("转发")}</button>`
           : "";
       const sizeStr = formatFileBytes(m.sizeBytes);
-      const readyBlob = m.localPath ? mediaObjectUrlCache.get(m.localPath) ?? "" : "";
-      const imgSrc = readyBlob || m.url;
+      const previewKey = m.localPath || previewMediaKey(m.url, ctx?.providerId, ctx?.accountUuid);
+      const previewAttrs = `data-media-provider="${escapeHtml(ctx?.providerId ?? "")}" data-media-account="${escapeHtml(ctx?.accountUuid ?? "")}"`;
+      const readyBlob = previewKey ? mediaObjectUrlCache.get(previewKey) ?? "" : "";
+      const imgSrc = readyBlob || (previewKey ? "" : m.url);
       const dimKey = m.localPath || m.url;
       const cachedDim = dimKey ? mediaImageDimensions.get(dimKey) : undefined;
       const dimAttrs = cachedDim
@@ -1970,8 +1989,8 @@ function renderMessageMediaHtml(
         : "";
 
       if (m.kind === "image") {
-        const imgTag = m.localPath
-          ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${safeCache}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
+        const imgTag = previewKey
+          ? `<img class="group-media-img" ${imgSrc ? `src="${escapeHtml(imgSrc)}"` : ""} data-cache-file="${escapeHtml(previewKey)}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`
           : `<img class="group-media-img" src="${safeUrl}" data-dim-key="${escapeHtml(dimKey)}"${dimAttrs} alt="${escapeHtml(m.name || t("生成图片"))}" />`;
         const imgFwd = forwardBtnHtml("mini-link-btn");
         return `
@@ -1979,7 +1998,7 @@ function renderMessageMediaHtml(
             <button
               class="group-media-img-btn"
               type="button"
-              data-media-preview-btn="1"
+              data-media-preview-btn="1" ${previewAttrs}
               data-media-kind="image"
               data-media-url="${safeUrl}"
               data-media-cache="${safeCache}"
@@ -2004,8 +2023,8 @@ function renderMessageMediaHtml(
         const videoStyleAttr = cachedVideoDim
           ? ` style="width:${cachedVideoDim.width}px;height:${cachedVideoDim.height}px"`
           : "";
-        const srcAttr = m.localPath
-          ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
+        const srcAttr = previewKey
+          ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${escapeHtml(previewKey)}"`
           : `src="${safeUrl}"`;
         return `
           <div class="group-media-video-wrap">
@@ -2026,8 +2045,8 @@ function renderMessageMediaHtml(
       }
 
       if (m.kind === "audio") {
-        const srcAttr = m.localPath
-          ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${safeCache}"`
+        const srcAttr = previewKey
+          ? `${readyBlob ? `src="${escapeHtml(readyBlob)}" ` : ""}data-cache-file="${escapeHtml(previewKey)}"`
           : `src="${safeUrl}"`;
         return `
           <div class="group-media-audio-wrap">
@@ -2057,7 +2076,7 @@ function renderMessageMediaHtml(
           <div class="group-media-doc-ops">
             ${
               canPreview
-                ? `<button class="mini-btn primary-text" type="button" data-media-preview-btn="1" data-media-kind="${escapeHtml(m.kind === "document" ? "document" : "file")}" data-media-url="${previewUrl}" data-media-cache="${safeCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" data-media-preview-text="${safePreview}" data-media-size="${m.sizeBytes ?? ""}">${tHtml("预览")}</button>`
+                ? `<button class="mini-btn primary-text" type="button" data-media-preview-btn="1" ${previewAttrs} data-media-kind="${escapeHtml(m.kind === "document" ? "document" : "file")}" data-media-url="${previewUrl}" data-media-cache="${safeCache}" data-media-mime="${safeMime}" data-media-name="${safeName}" data-media-preview-text="${safePreview}" data-media-size="${m.sizeBytes ?? ""}">${tHtml("预览")}</button>`
                 : ""
             }
             ${
@@ -3133,18 +3152,8 @@ function acceptSnapshot(nextSnap: ManagerSnapshot): boolean {
   if (!isSnapshotNewerOrEqual(nextSnap)) {
     return false;
   }
-  if (snapshot && accountIpPurityMap.size) {
-    const prior = new Map(snapshot.accounts.map(a => [a.uuid, a]));
-    const current = new Map(nextSnap.accounts.map(a => [a.uuid, a]));
-    for (const [uuid, a] of prior) {
-      const b = current.get(uuid);
-      if (!b || b.proxyUrl !== a.proxyUrl || b.proxyPoolId !== a.proxyPoolId ||
-          b.proxyPoolNodeId !== a.proxyPoolNodeId || b.proxyViaRelay !== a.proxyViaRelay ||
-          (a.proxyPoolId && JSON.stringify(snapshot.proxyPools) !== JSON.stringify(nextSnap.proxyPools))) {
-        accountIpPurityMap.delete(a.providerId + "::" + uuid);
-      }
-    }
-  }
+  accountIpPurityMap.reconcile(nextSnap);
+  poolNodePurityMap.reconcile(nextSnap);
   snapshot = nextSnap;
   return true;
 }
@@ -7888,8 +7897,8 @@ const ACCOUNT_GROUP_ALL = "__all__";
 const ACCOUNT_GROUP_UNGROUPED = "__ungrouped__";
 let selectedAccountGroupFilter = ACCOUNT_GROUP_ALL;
 
-const accountIpPurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; checkedAt?: number; error?: string }>();
-const poolNodePurityMap = new Map<string, { loading?: boolean; report?: IpPurityReport; error?: string }>();
+const accountIpPurityMap = new MuseRouteChecks();
+const poolNodePurityMap = new PoolChecks();
 
 function formatPoolPurityBadgeText(report: IpPurityReport): string {
   const shortType =
@@ -7930,15 +7939,16 @@ function formatPoolPurityTooltip(report: IpPurityReport): string {
 }
 
 function renderPoolNodePurityControls(nodeId: string, poolId: string | null | undefined, busy: boolean): string {
-  const entry = poolNodePurityMap.get(nodeId);
+  const entry = poolId ? poolNodePurityMap.get(poolId, nodeId) : undefined;
   if (entry?.loading) {
     return `<span class="pool-node-purity-badge is-loading" title="${tHtml("检测中…")}">···</span>`;
   }
   const badgeHtml = entry?.report
-    ? `<span class="pool-node-purity-badge is-${escapeHtml(entry.report.level)}" title="${escapeHtml(formatPoolPurityTooltip(entry.report))}">${escapeHtml(formatPoolPurityBadgeText(entry.report))}</span>`
+    ? `<span class="pool-node-purity-badge is-${escapeHtml(entry.report.level)}" title="${escapeHtml(formatPoolPurityTooltip(entry.report))}">${escapeHtml(formatPoolPurityBadgeText(entry.report))}</span>
+      <small>节点 HTTP · ${escapeHtml(entry.report.ip)} · ${entry.checkedAt ? escapeHtml(new Date(entry.checkedAt).toLocaleString()) : ""}</small>`
     : entry?.error
       ? `<span class="pool-node-purity-badge is-high_risk" title="${escapeHtml(entry.error)}">!</span>`
-      : "";
+      : `<small>${entry?.stale ? "配置已变更" : "未检测"}</small>`;
   const disAttr = busy || !poolId ? "disabled" : "";
   const titleText = poolId ? t("检测该节点 IP 纯净度") : t("请先保存代理池后再检测该节点 IP 纯净度");
   return `${badgeHtml}<button class="pool-node-purity-btn" data-check-pool-node-purity="${escapeHtml(nodeId)}" data-purity-pool-id="${escapeHtml(poolId || "")}" type="button" title="${escapeHtml(titleText)}" ${disAttr}>🛡</button>`;
@@ -9596,10 +9606,10 @@ function renderDesktopDetailDrawer(
                 : t("检测 IP 纯净度");
             const cardHtml = pEntry?.report
               ? renderIpPurityCardHtml(pEntry.report, getLanguage() === "en", { compact: true }) +
-                  `<div class="modal-hint">${pEntry.checkedAt ? "上次手动检测 " + escapeHtml(new Date(pEntry.checkedAt).toLocaleString()) : "代理测试结果"}，仅代表检测时的出口</div>`
+                  `<div class="modal-hint">HTTP 检测 · ${escapeHtml(pEntry.connection ?? "")} · ${pEntry.checkedAt ? escapeHtml(new Date(pEntry.checkedAt).toLocaleString()) : ""}。仅代表检测时的出口。</div>`
               : pEntry?.error
                 ? `<div class="drawer-purity-err">${escapeHtml(pEntry.error)}</div>`
-                : "";
+                : `<div class="modal-hint">${pEntry?.stale ? "网络配置已变更，需重新检测出口" : pEntry?.loading ? "检测中…" : "实际出口尚未检测"}</div>`;
             return `
               <div class="drawer-purity-row">
                 <button class="drawer-purity-btn" data-check-account-purity="${escapeHtml(purityKey)}" type="button" ${pEntry?.loading ? "disabled" : ""}>🛡 ${escapeHtml(btnLabel)}</button>
@@ -11968,6 +11978,14 @@ async function setModal(
 
 let navSwitchGen = 0;
 
+async function confirmAccountNetworkChange(account: AccountRecord, current: () => boolean) {
+  if (account.providerId !== "muse" || !snapshot || isMobilePlatform(snapshot.platform)) return true;
+  return reviewRouteTasks(account.alias, action => invoke("inspect_muse_route", {
+    uuid: account.uuid, ...action
+  }), message => window.confirm(message),
+  () => new Promise<void>(resolve => window.setTimeout(resolve, 3000)), current);
+}
+
 async function callCommand(
   cmd: string,
   args: Record<string, unknown> = {},
@@ -12248,18 +12266,49 @@ function formatGroupPickerHint(
   return t("支持网页账号与 API / CLI 混合协同（已选 {0}/30）。", selectedCount);
 }
 
+const siteReports = new SiteReports();
+function renderSiteRules(uuid: string, instance?: number): string {
+  if (!instance) return '<div class="modal-hint">打开该账号网页后可读取防护等级并管理网站权限。</div>';
+  const row = siteReports.get(uuid, instance);
+  const data = row?.report;
+  const guard = !data ? "" : data.reputation == null ? "运行时未提供" : data.reputation ? "已启用" : "未启用";
+  const grid = data && siteGroups(data).map(({origin, controls}) =>
+    `<div class="modal-hint"><strong>${escapeHtml(origin)}</strong></div>
+    <div class="muse-warm-flags">${controls.map(({kind,label,state}) =>
+      `<label>${label} <select class="mini-select" data-site-perm="${kind}" data-origin="${escapeHtml(origin)}" ${row?.busy?"disabled":""}>
+        ${[["default","恢复默认"],["deny","拒绝"],["allow","允许"]].map(([value,name]) =>
+          `<option value="${value}" ${value === state ? "selected" : ""}>${name}</option>`).join("")}
+      </select></label>`).join("")}</div>`).join("");
+  return `<button type="button" class="mini-btn" data-site-refresh ${row?.busy?"disabled":""}>${row?.busy?"读取中…":"刷新网站权限"}</button>
+    ${row?.error ? `<div class="modal-hint" role="alert">${escapeHtml(row.error)}</div>` : ""}
+    ${data ? `<span class="modal-hint"> SmartScreen 信誉检查 · ${guard}</span>
+      <div class="modal-hint">下方权限立即生效，仅限当前账号和对应网站。账号总开关优先。撤销后可重新加载网页，结束正在使用的权限。</div>
+      ${grid || '<div class="modal-hint">当前没有可管理的 HTTPS 网站</div>'}` : ""}`;
+}
+
 function renderMuseWarmPanel(state: ManagerSnapshot, prefs: MuseWarmSettings, privacy: MusePrivacySettings, saving: boolean): string {
   const rows = warmRows(state, prefs);
+  const counts = warmSummary(state);
   const disabled = saving ? "disabled" : "";
   const flags = [
     ["startup", "启动时预热"], ["hover", "悬停预热"],
     ["refill", "自动补位"], ["keepOnSwitch", "切换后保留网页"]
   ] as const;
-  const pending = state.pendingCleanup.filter(k => k.providerId === "muse").length;
+  const cleanup = cleanupRows(state);
+  const pending = cleanup.length;
   return `<section class="setting-field muse-warm-panel" aria-label="Muse 预热池">
     <div class="setting-field-head"><strong>Muse 预热池</strong>
-      <span class="modal-hint">驻留 ${state.museWarmViews?.length ?? 0} 页${pending ? "　待清理 " + pending + " 个账号目录" : ""}</span>
+      <button id="muse-refresh-pool" type="button" class="mini-btn" ${disabled}>刷新任务状态</button>
     </div>
+    <div aria-live="polite" class="muse-pool-summary">
+      <strong>网页占用 ${counts.occupied} / ${counts.capacity}</strong>
+      <span class="modal-hint">可回收 ${counts.idle} 页　排队 ${counts.queued} 项${pending ? "　待清理 " + pending + " 个账号目录" : ""}</span>
+    </div>
+    ${pending ? `<div class="muse-warm-list"><div class="modal-hint">目录解锁后每 30 秒及下次启动时重试。单独重试不会再次删除账号。</div>
+      ${cleanup.map(row => `<div class="muse-warm-item">
+        <div class="setting-field-head"><strong>${row.retained ? "登录资料待清理" : "账号已移除，目录待清理"}</strong>
+        <button type="button" class="mini-btn" data-retry-muse-cleanup="${escapeHtml(row.uuid)}" ${disabled}>重试本项</button></div>
+        <div class="modal-hint">${escapeHtml(row.uuid)} · ${escapeHtml(row.reason)}</div></div>`).join("")}</div>` : ""}
     <div class="muse-warm-flags">${flags.map(([key, label]) =>
       `<label><input type="checkbox" class="setting-checkbox" data-muse-flag="${key}" ${prefs[key] ? "checked" : ""} ${disabled}> ${label}</label>`).join("")}
     </div>
@@ -12269,20 +12318,29 @@ function renderMuseWarmPanel(state: ManagerSnapshot, prefs: MuseWarmSettings, pr
     <div class="modal-hint">保留下限为 0 时可以回收全部空闲页。固定与暂停检查在保存后生效。预热和释放立即执行，释放网页保留登录资料。</div>
     <div class="muse-warm-list">${rows.map(r => {
       const id = escapeHtml(r.uuid);
+      const view = state.museWarmViews?.find(v => v.uuid === r.uuid && v.ready);
+      const privacyTitle = trackingTitle(privacy.strict.includes(r.uuid), !!state.settings.musePrivacy?.strict.includes(r.uuid),
+        siteReports.get(r.uuid, view?.instance)?.report);
       return `<div class="muse-warm-item">
         <div class="setting-field-head"><strong>${escapeHtml(localizeAccountAlias(r.alias))}</strong>
-        <span class="modal-hint">${r.mode}　${r.label}</span></div>
+        <span class="modal-hint">${r.mode} · ${r.label} · ${r.occupied ? "占 1 个名额" : "不占名额"}</span></div>
         <div class="modal-hint">资料 ${id.slice(0, 8)}　${escapeHtml(r.network)}${r.last ? "　上次使用 " + escapeHtml(r.last) : ""}</div>
+        <dl class="muse-warm-status">
+          <dt>当前任务</dt><dd>${r.tasks.map(task => escapeHtml(task)).join("<br>") || "暂无已识别任务"}</dd>
+          <dt>${r.occupied ? "保留原因" : "网页状态"}</dt><dd>${escapeHtml(r.reason)}${r.pinChanged ? " · 固定设置待保存" : ""}</dd>
+          ${r.waiting ? `<dt>排队原因</dt><dd>${escapeHtml(r.waiting)}</dd>` : ""}
+        </dl>
         <div class="muse-warm-flags">
           <label><input class="setting-checkbox" type="checkbox" data-muse-list="pinned" value="${id}" ${r.pin ? "checked" : ""} ${disabled}> 固定网页</label>
           <label><input class="setting-checkbox" type="checkbox" data-muse-list="paused" value="${id}" ${r.paused ? "checked" : ""} ${disabled}> 暂停后台检查</label>
-          <button class="mini-btn" type="button" data-muse-action="${r.action}" data-muse-uuid="${id}" ${r.disabled || saving ? "disabled" : ""}>${r.action === "release" ? "释放网页" : "手动预热"}</button>
+          <button class="mini-btn" type="button" data-muse-action="${r.action}" data-muse-uuid="${id}" title="${escapeHtml(r.actionTitle)}" ${r.disabled || saving ? "disabled" : ""}>${r.actionLabel}</button>
         </div>
-        ${state.platform === "windows" ? `<details><summary>网站隐私 · ${privacy.strict.includes(r.uuid) ? "严格" : "平衡"}</summary>
+        ${state.platform === "windows" ? `<details data-site-id="${id}" data-instance="${view?.instance ?? 0}" ${siteReports.open.has(r.uuid)?"open":""}><summary>${escapeHtml(privacyTitle)}</summary>
           <div class="muse-warm-flags">${([["strict", "严格跟踪防护"], ["askLocation", "允许网站请求定位"], ["blockCapture", "阻止相机、麦克风、通知和读取剪贴板"]] as const)
             .map(([key, label]) => `<label><input class="setting-checkbox" type="checkbox" data-muse-privacy="${key}" value="${id}" ${privacy[key].includes(r.uuid) ? "checked" : ""} ${disabled}> ${label}</label>`).join("")}
           </div>
-          <div class="modal-hint">保存后释放并重新打开网页。定位默认拒绝，其余权限由 WebView2 按网站管理。严格模式可能影响授权或媒体加载。</div>
+          <div class="modal-hint">跟踪防护保存后需重新打开网页。定位默认拒绝，其他权限首次使用由 WebView2 询问。严格模式可能影响授权或媒体加载。</div>
+          ${renderSiteRules(r.uuid,view?.instance)}
         </details>` : ""}
       </div>`;
     }).join("") || '<div class="modal-hint">添加 Muse 账号后可在这里管理网页。</div>'}</div>
@@ -14925,6 +14983,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       ? selectedPool.proxies.some((p) => /\{session\}|%7bsession%7d/i.test(p))
       : /\{session\}|%7bsession%7d/i.test(modal.proxyDraft);
     const poolNodeOptions = selectedPool ? buildPoolNodeOptions(selectedPool) : [];
+    const poolGone = Boolean(accountModal.proxyPoolIdDraft && !selectedPool);
+    const pinGone = Boolean(selectedPool && accountModal.proxyPoolNodeIdDraft
+      && accountModal.proxyPoolNodeIdDraft !== BATCH_BALANCED_NODE_ID
+      && !poolNodeOptions.some(n => n.id === accountModal.proxyPoolNodeIdDraft));
     const poolNodeUsage =
       selectedPool && !selectedPool.dynamicRotating
         ? buildPoolNodeUsageMap(state.accounts, selectedPool.id)
@@ -14987,10 +15049,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <input id="modal-group-input" class="modal-input" maxlength="32" list="modal-group-datalist" placeholder="${tHtml("例如：主力号、工作、客户 A")}" value="${escapeHtml(modal.groupDraft ?? "")}" autocomplete="off" ${saving ? "disabled" : ""} />
           <datalist id="modal-group-datalist">${collectAllAccountGroupNames(state).map((g) => `<option value="${escapeHtml(g)}"></option>`).join("")}</datalist>
           ${supportsProxy ? `
-            ${pools.length > 0 ? `
+            ${pools.length > 0 || poolGone ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
               <select id="modal-proxy-pool-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
-                <option value="" ${!selectedPool ? "selected" : ""}>${tHtml("不使用代理池（独立代理 / 系统直连）")}</option>
+                ${poolGone ? `<option value="${escapeHtml(accountModal.proxyPoolIdDraft)}" selected disabled>待处理 · 原代理池缺失</option>` : ""}
+                <option value="" ${!accountModal.proxyPoolIdDraft ? "selected" : ""}>${tHtml("不使用代理池（独立代理 / 系统直连）")}</option>
                 ${pools
                   .map(
                     (pl) =>
@@ -15002,7 +15065,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             ${
               selectedPool
                 ? `
-                  <label class="modal-desc" for="modal-proxy-pool-node-select">${tHtml(isBatch ? "池内节点分配（推荐智能均分，避免多号扎堆同 IP）" : "池内指定节点（推荐手动固定，多号可共用）")}</label>
+                  ${pinGone ? `<div class="pool-warn-hint">此账号的网络请求已暂停。请在代理池中恢复原节点，或在下方重新选择。保留原选项不会自动改用其他线路。</div>` : ""}
+               <label class="modal-desc" for="modal-proxy-pool-node-select">${tHtml(isBatch ? "池内节点分配（推荐智能均分，避免多号扎堆同 IP）" : "池内指定节点（推荐手动固定，多号可共用）")}</label>
                   <div class="proxy-input-row">
                     <select id="modal-proxy-pool-node-select" class="modal-input modal-select" ${saving || proxyTesting ? "disabled" : ""}>
                       ${
@@ -15010,7 +15074,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           ? `<option value="${BATCH_BALANCED_NODE_ID}" ${accountModal.proxyPoolNodeIdDraft === BATCH_BALANCED_NODE_ID ? "selected" : ""}>${tHtml("✨ 智能均分池内节点（按当前负载最少优先固定分配，共 {0} 个节点）", poolNodeOptions.length)}</option>`
                           : ""
                       }
-                      ${poolNodeOptions
+                      ${pinGone ? `<option selected disabled>待处理 · 原固定节点已移除或停用</option>` : ""}
+              ${poolNodeOptions
                         .map((opt) => {
                           const cnt = poolNodeUsage.get(opt.id) ?? 0;
                           const suffix = cnt > 0 ? t("（已绑 {0} 号）", cnt) : "";
@@ -15026,7 +15091,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   ${showAccountAutoAssignWarn ? `<div class="pool-warn-hint">${tHtml("不建议自动分配，请手动固定节点以防节点变动导致 IP 漂移")}</div>` : ""}
                 `
                 : `
-                  <div class="account-proxy-label-row">
+                  ${poolGone ? `<div class="pool-warn-hint">原代理池缺失，账号已暂停。请重新选择代理池，或先选择不使用代理池，再设置独立代理或系统网络。</div>` : ""}
+                <div class="account-proxy-label-row">
                     <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / HTTPS / SOCKS5，留空使用系统网络）")}</label>
                     ${renderInlineProxySponsorTabs("account_proxy")}
                   </div>
@@ -15096,7 +15162,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 ok: testRes?.ok,
                 message: testRes?.message,
               };
-              return `<div id="proxy-hop-trace-host">${renderProxyHopTraceHtml(stageState, getLanguage() === "en")}</div>`;
+              return `<div class="modal-hint" data-muse-draft-probe>编辑中的配置 · 独立 HTTP 测试 ${modal.probeAt ? escapeHtml(new Date(modal.probeAt).toLocaleString()) : ""}，不更新已保存账号的出口记录</div>
+                <div id="proxy-hop-trace-host">${renderProxyHopTraceHtml(stageState, getLanguage() === "en")}</div>`;
             })()}
             <div class="modal-hint">${
               selectedPool
@@ -16634,8 +16701,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                             state.settings.sharedIpWarningEnabled !== false
                               ? classifySameIpRiskLevel(assignedCnt)
                               : "none";
+                          const pinGone = selectedNodeId && !draftNodeOptions.some(o => o.id === selectedNodeId);
                           const nodeSelectHtml =
-                            checked && draftNodeOptions.length > 0
+                            checked && (draftNodeOptions.length > 0 || pinGone)
                               ? `
                                 <select
                                   class="mini-select pool-account-node-select ${assignedRisk !== "none" ? `is-${assignedRisk}` : ""}"
@@ -16643,6 +16711,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                                   data-pool-account-node-uuid="${escapeHtml(acc.uuid)}"
                                   ${saving ? "disabled" : ""}
                                 >
+                                  ${pinGone ? `<option selected disabled>待处理 · 保留原固定节点</option>` : ""}
                                   ${draftNodeOptions
                                     .map((opt) => {
                                       const cnt = nodeAssignCounts.get(opt.id) ?? 0;
@@ -16657,6 +16726,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                                     .join("")}
                                   <option value="" ${!selectedNodeId ? "selected" : ""}>${tHtml("自动分配（不建议）")}</option>
                                 </select>
+                                ${pinGone ? `<button class="mini-link-btn" data-restore-pin="${escapeHtml(accKeyStr)}" type="button" ${busyPool ? "disabled" : ""}>恢复节点</button>` : ""}
                               `
                               : "";
                           return `
@@ -16672,7 +16742,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                           `;
                         })
                         .join("");
-                return `${batchRow}${warnHint}<div class="pool-account-list">${listHtml}</div>`;
+                const review = poolReview(state.accounts, ppModal, state.settings.relayProxy);
+                const summary = review.changes.length
+                  ? `<details class="pool-warn-hint"><summary>保存前核对 · 涉及 ${review.changes.length} 个账号</summary>
+                    <div style="max-height:160px;overflow:auto">${review.changes.map(c => `<div>${escapeHtml(c)}</div>`).join("")}</div>
+                    <div>缺失的固定节点会保留绑定并暂停。恢复原节点、重新选择节点，或取消勾选并确认改用系统网络。</div></details>` : "";
+                return `${batchRow}${warnHint}${summary}<div class="pool-account-list">${listHtml}</div>`;
               })()}
               <div class="modal-hint">${tHtml(
                 "已取消自动故障切换：账号固定走所选节点，节点不通时报错拦截不切 IP、不走直连；多账号可手动共用同一节点。",
@@ -17678,7 +17753,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   }
   if (modal.kind === "media-preview") {
     const mp = modal;
-    const readyUrl = mp.loadedBlobUrl || (mp.localPath ? mediaObjectUrlCache.get(mp.localPath) : "") || mp.url;
+    const readyUrl = mp.loadedBlobUrl || (mp.localPath ? mediaObjectUrlCache.get(mp.localPath) : "") || (/^https?:/i.test(mp.url.trim()) ? "" : mp.url);
     const isPdf =
       (mp.mimeType || "").toLowerCase().includes("pdf") ||
       mp.name.toLowerCase().endsWith(".pdf");
@@ -17735,7 +17810,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               mp.localPath
                 ? `<button class="btn primary" data-media-save-cache="${escapeHtml(mp.localPath)}" data-media-save-name="${escapeHtml(mp.name)}" type="button">${isMobilePlatform(snapshot?.platform) && (mp.mediaKind === "image" || mp.mediaKind === "video") ? tHtml("保存到相册") : tHtml("保存到下载")}</button>`
                 : isSafeExternalHttpUrl(mp.url) || mp.url.trim().toLowerCase().startsWith("data:")
-                  ? `<button class="btn primary" data-media-save-url="${escapeHtml(mp.url)}" data-media-save-name="${escapeHtml(mp.name)}" data-media-save-mime="${escapeHtml(mp.mimeType ?? "")}" type="button">${isMobilePlatform(snapshot?.platform) && (mp.mediaKind === "image" || mp.mediaKind === "video") ? tHtml("保存到相册") : tHtml("保存到下载")}</button>`
+                  ? `<button class="btn primary" data-media-save-url="${escapeHtml(mp.url)}" data-media-save-provider="${escapeHtml(mp.providerId ?? "")}" data-media-save-account="${escapeHtml(mp.accountUuid ?? "")}" data-media-save-name="${escapeHtml(mp.name)}" data-media-save-mime="${escapeHtml(mp.mimeType ?? "")}" type="button">${isMobilePlatform(snapshot?.platform) && (mp.mediaKind === "image" || mp.mediaKind === "video") ? tHtml("保存到相册") : tHtml("保存到下载")}</button>`
                   : ""
             }
             ${!mp.localPath && isSafeExternalHttpUrl(mp.url) ? `<a class="btn" href="${escapeHtml(mp.url)}" target="_blank" rel="noopener noreferrer">${tHtml("打开原链接")}</a>` : ""}
@@ -17854,7 +17929,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                 gm.confirmBatchDelete && selectedSet.size > 0
                   ? `
                     <div class="acc-group-mgr-confirm" role="alert">
-                      <span>${tHtml("确认彻底移除选中的 {0} 个账号？将清除本机浏览资料与 Cookie，不可撤销。", selectedSet.size)}</span>
+                      <span>${tHtml("确认彻底移除选中的 {0} 个账号？不可撤销。", selectedSet.size)}${escapeHtml(museRemovalScope)}</span>
                       <div class="acc-group-mgr-confirm-ops">
                         <button id="acc-group-mgr-delete-cancel" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
                         <button id="acc-group-mgr-delete-confirm" class="btn danger mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("确认删除 ({0})", selectedSet.size)}</button>
@@ -17987,7 +18062,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card">
         <div class="modal-title">${tHtml("移除「{0}」", escapeHtml(modal.account.alias))}</div>
-        <div class="modal-desc">${tHtml("将关闭该视图并彻底清除本机独立浏览资料（Cookie 与存储）。云端账号及历史对话仍由官方保留。")}</div>
+        <div class="modal-desc">${escapeHtml(modal.account.uuid)}<br>${escapeHtml(museRemovalScope)}</div>
         <div class="modal-footer">
           <button id="modal-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
           <button id="modal-confirm-btn" class="btn danger" type="button">${tHtml("确认移除")}</button>
@@ -19524,7 +19599,9 @@ function renderHistory({ owner, before, history }: ReturnType<typeof chatPage>):
         <div class="group-msg-head">${escapeHtml(name)} · ${escapeHtml(formatChatDividerTime(message.createdAtMs))}</div>
         <div class="group-bubble ${role}">
           <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(content || message.error || "", [])}</div>
-          ${renderMessageMediaHtml(message.media ?? [])}
+          ${renderMessageMediaHtml(message.media ?? [], owner.startsWith("direct:")
+            ? { providerId: owner.split(":")[1], accountUuid: owner.split(":")[2] }
+            : { providerId: message.sender?.providerId, accountUuid: message.sender?.uuid })}
         </div>
       </div>
     </div>`;
@@ -22602,6 +22679,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  accountIpPurityMap.reconcile(snapshot);
+  poolNodePurityMap.reconcile(snapshot);
   if (imeComposing) {
     const ae = document.activeElement;
     const isEditing =
@@ -23280,9 +23359,13 @@ function bindGroupMessageRegionEvents(
       const isPdf =
         (mimeType || "").toLowerCase().includes("pdf") ||
         name.toLowerCase().endsWith(".pdf");
-      const cachedPdf = localPath ? pdfPreviewPagesCache.get(localPath) : url ? pdfPreviewPagesCache.get(url) : undefined;
+      const providerId = btn.dataset.mediaProvider;
+      const accountUuid = btn.dataset.mediaAccount;
+      const previewKey = localPath || previewMediaKey(url, providerId, accountUuid);
+      const cachedPdf = pdfPreviewPagesCache.get(previewKey || url);
       const previewModal = {
         kind: "media-preview" as const,
+        providerId, accountUuid,
         mediaKind,
         url,
         localPath,
@@ -23290,20 +23373,20 @@ function bindGroupMessageRegionEvents(
         name,
         textPreview,
         sizeBytes: Number.isFinite(sizeRaw) ? sizeRaw : null,
-        loading: isPdf ? !cachedPdf && Boolean(localPath || url) : Boolean(localPath),
+        loading: isPdf ? !cachedPdf && Boolean(previewKey || url) : Boolean(previewKey),
         loadedText: null as string | null,
-        loadedBlobUrl: localPath ? mediaObjectUrlCache.get(localPath) ?? null : null,
+        loadedBlobUrl: previewKey ? mediaObjectUrlCache.get(previewKey) ?? null : null,
         pdfPages: cachedPdf?.pages ?? null,
         pdfPageCount: cachedPdf?.pageCount ?? null,
         error: null as string | null,
       };
       await setModal(previewModal);
-      if (localPath) {
+      if (previewKey) {
         try {
-          const payload = await fetchCachedMediaPayload(localPath);
+          const payload = await fetchCachedMediaPayload(previewKey);
           const payloadIsPdf = isPdf || (payload.mimeType || "").toLowerCase().includes("pdf");
           if (payloadIsPdf) {
-            const rendered = await renderPdfPagesFromBase64(localPath, payload.dataBase64);
+            const rendered = await renderPdfPagesFromBase64(previewKey, payload.dataBase64);
             if ((modal as unknown) === previewModal) {
               previewModal.loading = false;
               previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
@@ -23313,7 +23396,7 @@ function bindGroupMessageRegionEvents(
               render();
             }
           } else {
-            const blobUrl = await getOrCreateMediaBlobUrl(localPath);
+            const blobUrl = await getOrCreateMediaBlobUrl(previewKey, payload);
             if ((modal as unknown) === previewModal) {
               previewModal.loading = false;
               previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
@@ -24757,6 +24840,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
       return;
     }
+    if (!window.confirm(`将移除 ${accountKeys.length} 个账号。\n${museRemovalScope}\n移除操作无法撤销，是否继续？`)) return;
     chatMultiSelectDeleting = true;
     rerenderPreservingScroll();
     try {
@@ -24765,7 +24849,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       snapshot = {
         ...nextSnap,
-        notice: t("已批量删除 {0} 个账号", accountKeys.length),
+        notice: nextSnap.notice || t("已处理所选账号，请核对待清理目录"),
       };
       syncViewModeFromSnapshot(snapshot);
       exitChatMultiSelectMode();
@@ -26220,9 +26304,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const isPdf =
         (mimeType || "").toLowerCase().includes("pdf") ||
         name.toLowerCase().endsWith(".pdf");
-      const cachedPdf = localPath ? pdfPreviewPagesCache.get(localPath) : url ? pdfPreviewPagesCache.get(url) : undefined;
+      const providerId = btn.dataset.mediaProvider;
+      const accountUuid = btn.dataset.mediaAccount;
+      const previewKey = localPath || previewMediaKey(url, providerId, accountUuid);
+      const cachedPdf = pdfPreviewPagesCache.get(previewKey || url);
       const previewModal = {
         kind: "media-preview" as const,
+        providerId, accountUuid,
         mediaKind,
         url,
         localPath,
@@ -26230,20 +26318,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         name,
         textPreview,
         sizeBytes: Number.isFinite(sizeRaw) ? sizeRaw : null,
-        loading: isPdf ? !cachedPdf && Boolean(localPath || url) : Boolean(localPath),
+        loading: isPdf ? !cachedPdf && Boolean(previewKey || url) : Boolean(previewKey),
         loadedText: null as string | null,
-        loadedBlobUrl: localPath ? mediaObjectUrlCache.get(localPath) ?? null : null,
+        loadedBlobUrl: previewKey ? mediaObjectUrlCache.get(previewKey) ?? null : null,
         pdfPages: cachedPdf?.pages ?? null,
         pdfPageCount: cachedPdf?.pageCount ?? null,
         error: null as string | null,
       };
       await setModal(previewModal);
-      if (localPath) {
+      if (previewKey) {
         try {
-          const payload = await fetchCachedMediaPayload(localPath);
+          const payload = await fetchCachedMediaPayload(previewKey);
           const payloadIsPdf = isPdf || (payload.mimeType || "").toLowerCase().includes("pdf");
           if (payloadIsPdf) {
-            const rendered = await renderPdfPagesFromBase64(localPath, payload.dataBase64);
+            const rendered = await renderPdfPagesFromBase64(previewKey, payload.dataBase64);
             if ((modal as unknown) === previewModal) {
               previewModal.loading = false;
               previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
@@ -26253,7 +26341,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               render();
             }
           } else {
-            const blobUrl = await getOrCreateMediaBlobUrl(localPath);
+            const blobUrl = await getOrCreateMediaBlobUrl(previewKey, payload);
             if ((modal as unknown) === previewModal) {
               previewModal.loading = false;
               previewModal.loadedText = payload.textContent ?? previewModal.textPreview ?? null;
@@ -27667,6 +27755,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   async function openSettingsModal(initialTab: SettingsTab = "general"): Promise<void> {
     if (modal.kind !== "none") return;
+    siteReports.clear();
     const bridgeCfg = state.settings.browserBridge;
     const cu = state.settings.computerUse;
     const lm = state.settings.localMcp;
@@ -27806,6 +27895,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       gwPoolTestResults: {},
     };
     await setModal(openingModal);
+    if (state.platform === "windows") {
+      const reads = (state.museWarmViews ?? []).filter(v => v.ready && v.instance).map(v =>
+        siteReports.load(v.uuid, v.instance!, () => invoke<SiteReport>("muse_site_permissions",
+          {uuid: v.uuid, instance: v.instance, change: null})));
+      if (reads.length) void Promise.all(reads).then(() => {
+        if (modal === openingModal) rerenderPreservingScroll();
+      });
+    }
     requestAnimationFrame(() => {
       document.querySelector<HTMLElement>(`.settings-tabs [data-settings-tab="${resolvedTab}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
     });
@@ -30296,14 +30393,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           .split(/[|,，\s]+/)
           .map((s) => s.trim().toLowerCase())
           .filter(Boolean);
+        const previousEnabled = new Map(cur.subNodes.map(n => [n.id, n.enabled]));
         const mapped = fetched.map((n) => ({
           ...n,
-          enabled:
-            terms.length > 0
-              ? terms.some((t) => n.name.toLowerCase().includes(t))
-              : true,
+          enabled: (previousEnabled.get(n.id) ?? true) &&
+            (!terms.length || terms.some((t) => n.name.toLowerCase().includes(t))),
         }));
         if (modal === cur) {
+          const next = poolReview(state.accounts, {...cur, subNodes: mapped}, state.settings.relayProxy);
+          if (next.changes.length && !window.confirm(reviewText(next.changes,
+            "将用本次订阅更新草稿。保存后才会生效，取消会保留当前草稿。继续吗？"))) return;
           cur.subNodes = mapped;
           cur.subTestMap = undefined;
         }
@@ -30378,8 +30477,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const nodeId = btn.dataset.checkPoolNodePurity;
         const poolId = btn.dataset.purityPoolId;
         if (!nodeId || !poolId) return;
-        if (poolNodePurityMap.get(nodeId)?.loading) return;
-        poolNodePurityMap.set(nodeId, { loading: true });
+        if (poolNodePurityMap.get(poolId,nodeId)?.loading || !window.confirm(exitProbeNotice("已保存的代理池节点"))) return;
+        const finish = snapshot && poolNodePurityMap.begin(snapshot, poolId, nodeId);
+        if (!finish) return;
         render();
         try {
           const report = await invoke<IpPurityReport>("check_ip_purity", {
@@ -30389,9 +30489,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyPoolId: poolId,
             proxyPoolNodeId: nodeId,
           });
-          poolNodePurityMap.set(nodeId, { report });
+          finish(snapshot, { report, checkedAt:Date.now() });
         } catch (err) {
-          poolNodePurityMap.set(nodeId, { error: t("节点纯净度检测失败：{0}", String(err)) });
+          finish(snapshot, { error: t("节点纯净度检测失败：{0}", String(err)) });
         }
         if (modal.kind === "proxy-pool") {
           render();
@@ -30526,6 +30626,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       cur.autoAssignWarn = true;
       render();
+    });
+
+    document.querySelectorAll<HTMLButtonElement>("[data-restore-pin]").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (modal.kind !== "proxy-pool" || modal.saving || modal.subFetching || modal.testing) return;
+        const id = modal.accountNodeDraft[button.dataset.restorePin || ""] || "";
+        const restore = restorePin(modal, id);
+        if (!restore) {
+          modal.error = "当前订阅已没有原节点，请更新订阅恢复相同节点，或重新选择代理。";
+        } else {
+          Object.assign(modal, restore);
+          modal.error = undefined;
+          modal.subTestMap = undefined;
+        }
+        render();
+      });
     });
 
     document.querySelectorAll<HTMLSelectElement>("[data-pool-account-node-uuid]").forEach((sel) => {
@@ -30692,9 +30808,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.saving = true;
       render();
       const removing = modal.poolId;
-      const bound = snapshot?.accounts.filter(a => a.proxyPoolId === removing) ?? [];
+      const relay = snapshot?.settings.relayProxy;
+      const bound = snapshot?.accounts.filter(a => a.proxyPoolId === removing ||
+        (a.proxyViaRelay && relay?.enabled && relay.poolId === removing)) ?? [];
       if (bound.length) {
-        modal.error = t("请先调整以下账号的代理绑定，再删除代理池") + "　" + bound.map(a => a.alias).join("、");
+        modal.error = t("请先调整以下账号的代理绑定，再删除代理池") + "　" + bound.map(poolAccountLabel).join("、");
+        modal.saving = false;
+        render();
+        return;
+      }
+      if (!window.confirm("当前没有账号绑定此池。确认移除此代理池和全部节点吗？")) {
         modal.saving = false;
         render();
         return;
@@ -31909,8 +32032,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (sep <= 0) return;
       const pid = purityKey.slice(0, sep);
       const uuid = purityKey.slice(sep + 2);
-      if (accountIpPurityMap.get(purityKey)?.loading) return;
-      accountIpPurityMap.set(purityKey, { loading: true });
+      const target = snapshot?.accounts.find(a => a.uuid === uuid && a.providerId === pid);
+      if (!target) return;
+      const connection = accountConnection(target);
+      if (!window.confirm(exitProbeNotice(connection))) return;
+      const finish = snapshot && accountIpPurityMap.begin(snapshot, purityKey);
+      if (!finish) return;
       rerenderPreservingScroll();
       try {
         const report = await invoke<IpPurityReport>("check_ip_purity", {
@@ -31920,9 +32047,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyPoolId: null,
           proxyPoolNodeId: null,
         });
-        accountIpPurityMap.set(purityKey, { report, checkedAt: Date.now() });
+        finish(snapshot, { report, checkedAt: Date.now(), connection });
       } catch (err) {
-        accountIpPurityMap.set(purityKey, { error: t("IP 纯净度检测失败：{0}", String(err)) });
+        finish(snapshot, { error: t("IP 纯净度检测失败：{0}", String(err)) });
       }
       rerenderPreservingScroll();
     });
@@ -32452,6 +32579,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  function clearDraftProbe(draft: AccountDraft) {
+    draft.probeAt = undefined;
+    draft.proxyTestStage = null;
+    draft.proxyTestResult = null;
+    document.querySelector("#proxy-hop-trace-host")?.remove();
+    document.querySelector("[data-muse-draft-probe]")?.remove();
+  }
   document.querySelector<HTMLSelectElement>("#modal-proxy-pool-select")?.addEventListener("change", (ev) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     const nextPoolId = (ev.currentTarget as HTMLSelectElement).value;
@@ -32472,7 +32606,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } else {
       modal.proxyPoolNodeIdDraft = "";
     }
-    modal.proxyTestResult = null;
+    clearDraftProbe(modal);
     modal.error = undefined;
     render();
   });
@@ -32480,7 +32614,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLSelectElement>("#modal-proxy-pool-node-select")?.addEventListener("change", (ev) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyPoolNodeIdDraft = (ev.currentTarget as HTMLSelectElement).value;
-    modal.proxyTestResult = null;
+    clearDraftProbe(modal);
     modal.error = undefined;
     render();
   });
@@ -32489,7 +32623,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     const val = (ev.currentTarget as HTMLSelectElement).value;
     modal.proxyRelayModeDraft = val === "none" || val === "relay" ? val : "system";
-    modal.proxyTestResult = null;
+    clearDraftProbe(modal);
     modal.error = undefined;
     render();
   });
@@ -32497,7 +32631,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#modal-proxy-relay-input")?.addEventListener("input", (ev) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     modal.proxyRelayUrlDraft = (ev.currentTarget as HTMLInputElement).value;
-    modal.proxyTestResult = null;
+    clearDraftProbe(modal);
     modal.error = undefined;
   });
 
@@ -32507,10 +32641,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return;
     }
     currentModal.proxyRotating = true;
-    currentModal.proxyTestResult = null;
+    clearDraftProbe(currentModal);
     currentModal.error = undefined;
     render();
     try {
+      if (!await confirmAccountNetworkChange(currentModal.account, () => modal === currentModal)) return;
       const nextState = await invoke<ManagerSnapshot>("rotate_account_proxy_session", {
         providerId: currentModal.account.providerId,
         uuid: currentModal.account.uuid,
@@ -32543,6 +32678,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const currentModal = modal;
     if (currentModal.kind !== "add" && currentModal.kind !== "rename") return;
     if (currentModal.saving || currentModal.proxyTesting) return;
+    if (!window.confirm(exitProbeNotice("编辑中的网络配置"))) return;
+    const probeAt = currentModal.probeAt = Date.now();
     const pid =
       currentModal.kind === "add" ? currentModal.providerId : currentModal.account.providerId;
     currentModal.proxyTesting = true;
@@ -32601,7 +32738,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         proxyRelayUrl: relayMode === "relay" ? (currentModal.proxyRelayUrlDraft ?? "").trim() || null : null,
         proxySkipSystemProxy: relayMode === "none",
       });
-      if (modal === currentModal) {
+      if (modal === currentModal && currentModal.probeAt === probeAt) {
         currentModal.proxyTestResult = res;
         const prev = currentModal.proxyTestStage;
         const sameRun = Boolean(prev?.testRunId && res.testRunId && prev.testRunId === res.testRunId);
@@ -32632,14 +32769,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ok: res.ok,
           message: res.message,
         };
-        if (currentModal.kind === "rename" && mergedExitPurity) {
-          accountIpPurityMap.set(`${currentModal.account.providerId}::${currentModal.account.uuid}`, {
-            report: mergedExitPurity,
-          });
-        }
       }
     } catch (err) {
-      if (modal === currentModal) {
+      if (modal === currentModal && currentModal.probeAt === probeAt) {
         currentModal.error = String(err);
         const prev = currentModal.proxyTestStage;
         currentModal.proxyTestStage = {
@@ -33287,6 +33419,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const field = ev.currentTarget as HTMLInputElement;
     modal.museWarm.idleFloor = Math.max(0, Math.min(24, Math.trunc(field.valueAsNumber || 0)));
   });
+  document.querySelectorAll<HTMLDetailsElement>("details[data-site-id]").forEach(el => {
+    const id = el.dataset.siteId!;
+    const instance = Number(el.dataset.instance);
+    const read = async (change: PermissionChange | null = null) => {
+      if (!instance || modal.kind !== "settings" || modal.saving) return;
+      const current = modal;
+      const pending = siteReports.load(id, instance, () => invoke<SiteReport>("muse_site_permissions", {uuid:id, instance, change}));
+      el.querySelectorAll<HTMLSelectElement | HTMLButtonElement>("[data-site-perm],[data-site-refresh]").forEach(i => i.disabled = true);
+      await pending;
+      if (modal === current) rerenderPreservingScroll();
+    };
+    el.addEventListener("toggle", () => {
+      if (!el.isConnected) return;
+      if (el.open) {
+        siteReports.open.add(id);
+        if (instance && !siteReports.get(id,instance)) void read();
+      } else siteReports.open.delete(id);
+    });
+    el.querySelector("[data-site-refresh]")?.addEventListener("click", () => void read());
+    el.querySelectorAll<HTMLSelectElement>("[data-site-perm]").forEach(select => {
+      select.addEventListener("change", () => {
+        siteReports.open.add(id);
+        void read({origin:select.dataset.origin!, kind:select.dataset.sitePerm!, state:select.value});
+      });
+    });
+  });
   document.querySelectorAll<HTMLInputElement>("[data-muse-privacy]").forEach(input => {
     input.addEventListener("change", () => {
       if (modal.kind !== "settings") return;
@@ -33297,7 +33455,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.musePrivacy[key] = [...ids];
       if (key === "strict") {
         const summary = input.closest("details")?.querySelector("summary");
-        if (summary) summary.textContent = input.checked ? "网站隐私 · 严格" : "网站隐私 · 平衡";
+        if (summary) summary.textContent = trackingTitle(input.checked, !!state.settings.musePrivacy?.strict.includes(input.value),
+          siteReports.get(input.value, Number(input.closest("details")?.dataset.instance))?.report);
       }
     });
   });
@@ -33312,17 +33471,51 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     });
   });
+  document.querySelectorAll<HTMLButtonElement>("[data-retry-muse-cleanup]").forEach(btn => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "settings" || modal.saving || btn.disabled) return;
+      const current = modal;
+      btn.disabled = true;
+      try {
+        const result = await invoke<ManagerSnapshot>("retry_muse_cleanup", { uuid: btn.dataset.retryMuseCleanup });
+        acceptSnapshot(result);
+        if (modal === current) current.error = undefined;
+        if (result.notice) showInlineNotice(result.notice);
+      } catch (err) {
+        if (modal === current) current.error = String(err);
+      } finally {
+        if (modal === current) rerenderPreservingScroll();
+      }
+    });
+  });
+  document.querySelector<HTMLButtonElement>("#muse-refresh-pool")?.addEventListener("click", async ev => {
+    if (modal.kind !== "settings" || modal.saving) return;
+    const current = modal;
+    const button = ev.currentTarget as HTMLButtonElement;
+    button.disabled = true;
+    button.textContent = "刷新中…";
+    try {
+      acceptSnapshot(await invoke<ManagerSnapshot>("refresh_muse_pool"));
+      if (modal === current) current.error = undefined;
+    } catch (err) {
+      if (modal === current) current.error = String(err);
+    } finally {
+      if (modal === current) rerenderPreservingScroll();
+    }
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-muse-action]").forEach(btn => {
     btn.addEventListener("click", async () => {
       if (modal.kind !== "settings" || modal.saving || btn.disabled) return;
       const current = modal;
       const action = btn.dataset.museAction;
+      const force = action?.startsWith("force-release:");
+      if (force && !window.confirm("该网页可能仍在上传或生成。强制关闭可能中断本机操作，远端任务可能继续且仍会计费。请先核对原任务，程序不会自动重发。确定释放该网页吗？")) return;
       btn.disabled = true;
       try {
         await invoke("prewarm_account", { providerId: "muse", uuid: btn.dataset.museUuid, action });
         acceptSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
         if (modal === current) current.error = undefined;
-        showInlineNotice(action === "release" ? "网页已释放" : "已请求预热");
+        showInlineNotice(force || action === "release" ? "网页已释放" : "已请求预热");
       } catch (err) {
         if (modal === current) current.error = String(err);
         showInlineNotice(String(err));
@@ -35329,7 +35522,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         });
         snapshot = {
           ...nextSnap,
-          notice: t("已批量删除 {0} 个账号", accountKeys.length),
+          notice: nextSnap.notice || t("已处理所选账号，请核对待清理目录"),
         };
         syncViewModeFromSnapshot(snapshot);
         gm.selectedKeys = [];
@@ -35427,7 +35620,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (modal.kind === "add" || modal.kind === "rename") {
           if (input.id === "modal-proxy-input") {
             modal.proxyDraft = input.value;
-            modal.proxyTestResult = null;
+            clearDraftProbe(modal);
             document.querySelector("#proxy-test-result")?.remove();
           } else if (input.id === "modal-timezone-input") {
             modal.timezoneDraft = input.value;
@@ -35487,7 +35680,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#modal-confirm-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
     if (currentModal.kind === "add" || currentModal.kind === "rename") {
-      if (currentModal.saving) return;
+      if (currentModal.saving || currentModal.proxyRotating) return;
       const supportsProxy = supportsAccountProxy(state.platform);
       const alias = currentModal.draft.trim();
       const proxyPoolId = supportsProxy ? currentModal.proxyPoolIdDraft.trim() : undefined;
@@ -35603,6 +35796,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               ? (currentModal.proxyRelayUrlDraft ?? "").trim()
               : ""
             : undefined;
+        if (currentModal.kind === "rename" && networkEdited(currentModal.account, {
+          proxyUrl, proxyPoolId, proxyPoolNodeId, proxyViaRelay, proxyRelayUrl, proxySkipSystemProxy, timezone,
+        })) {
+          try {
+            if (!await confirmAccountNetworkChange(currentModal.account, () => modal === currentModal)) return;
+          } catch (err) {
+            currentModal.error = String(err);
+            return;
+          }
+        }
         saved = currentModal.kind === "add"
           ? await callCommand("add_account", {
             providerId: currentModal.providerId,
@@ -36099,7 +36302,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await setModal({ kind: "none" });
       await callCommand("delete_group_chat", { groupId: currentModal.group.id });
     } else if (currentModal.kind === "proxy-pool") {
-      if (currentModal.saving) return;
+      if (currentModal.saving || currentModal.subFetching || currentModal.testing) return;
+      const review = poolReview(state.accounts, currentModal, state.settings.relayProxy);
+      if (review.changes.length && !window.confirm(reviewText(review.changes,
+        "请确认以上网络变更。原固定节点失效的账号会暂停，恢复节点后可以继续使用。继续保存吗？"))) return;
       const lines = currentModal.proxiesDraft
         .split(/\r?\n/)
         .map((s) => s.trim())
@@ -36109,12 +36315,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       let saved = false;
       try {
-        const accountNodeAssignments = currentModal.selectedAccounts.map((k) => ({
-          member: k,
-          nodeId:
-            (currentModal.accountNodeDraft[proxyHealthKey(k.providerId, k.uuid)] ?? "").trim() ||
-            null,
-        }));
+        const accountNodeAssignments = review.assignments;
         saved = await callCommand("save_proxy_pool", {
           id: currentModal.poolId,
           name: currentModal.nameDraft.trim(),
@@ -38567,6 +38768,7 @@ async function bootstrap(): Promise<void> {
   }>("proxy-test-stage", (event) => {
     if (modal.kind !== "add" && modal.kind !== "rename") return;
     const p = event.payload;
+    if (!modal.probeAt || (modal.proxyTestStage?.testRunId && modal.proxyTestStage.testRunId !== p.testRunId)) return;
     if (!modal.proxyTesting && (!p.testRunId || modal.proxyTestStage?.testRunId !== p.testRunId)) {
       return;
     }
@@ -38627,11 +38829,6 @@ async function bootstrap(): Promise<void> {
       if (p.exitPurity !== undefined) {
         modal.proxyTestResult.exitPurity = p.exitPurity ?? null;
       }
-    }
-    if (modal.kind === "rename" && p.exitPurity) {
-      accountIpPurityMap.set(`${modal.account.providerId}::${modal.account.uuid}`, {
-        report: p.exitPurity,
-      });
     }
     const host = document.querySelector<HTMLElement>("#proxy-hop-trace-host");
     if (host) {

@@ -10,6 +10,35 @@ pub(super) struct DeferredWindowsCookieImport {
 
 pub(super) const DEFERRED_WINDOWS_COOKIES_FILE: &str = ".deferred-sync-cookies.json";
 
+// A pool owns the entire route. Do not carry private relay credentials or
+// independent-proxy switches across a binding, including legacy bindings.
+fn clear_independent_proxy(account: &mut AccountRecord) -> bool {
+  let changed = account.proxy_url.is_some() || account.proxy_via_relay
+    || account.proxy_relay_url.is_some() || account.proxy_skip_system_proxy;
+  account.proxy_url = None;
+  account.proxy_via_relay = false;
+  account.proxy_relay_url = None;
+  account.proxy_skip_system_proxy = false;
+  changed
+}
+
+#[cfg(test)]
+#[test]
+fn pool_binding_clears_independent_route_and_keeps_the_pin() {
+  let mut account: AccountRecord = serde_json::from_value(serde_json::json!({
+    "providerId":"muse", "alias":"example", "uuid":Uuid::new_v4().to_string(), "createdAtMs":1,
+    "proxyUrl":"https://example.invalid:8080", "proxyViaRelay":true,
+    "proxyRelayUrl":"http://relay.invalid:80", "proxySkipSystemProxy":true,
+    "proxyPoolId":"pool", "proxyPoolNodeId":"node"
+  })).unwrap();
+  assert!(clear_independent_proxy(&mut account));
+  assert!(account.proxy_url.is_none() && account.proxy_relay_url.is_none());
+  assert!(!account.proxy_via_relay && !account.proxy_skip_system_proxy);
+  assert_eq!(account.proxy_pool_id.as_deref(), Some("pool"));
+  assert_eq!(account.proxy_pool_node_id.as_deref(), Some("node"));
+  assert!(!clear_independent_proxy(&mut account));
+}
+
 impl SessionManager {
   #[cfg(desktop)]
   pub(super) fn check_pool_review(
@@ -1744,6 +1773,8 @@ impl SessionManager {
           .collect()
       });
 
+    #[cfg(desktop)]
+    self.refresh_muse_web_tasks(app).await;
     let (resolved_id, prev_pool, prev_account_bindings, prev_enable_ipv6, snap) = {
       let mut locked = self.inner.lock().await;
       let resolved_id = pool_id
@@ -1775,6 +1806,9 @@ impl SessionManager {
           || target_set.contains(&(acc.provider_id.clone(), acc.uuid.clone()))
           || ((ipv6_changed || relay_pool) && acc.proxy_via_relay)
         {
+          if acc.provider_id.is_muse() && muse_route::switching(&acc.uuid) {
+            return Err("账号网络正在切换，请稍后再保存代理池。".into());
+          }
           self.ensure_route_change_idle(&locked, acc)?;
         }
       }
@@ -1859,11 +1893,11 @@ impl SessionManager {
         );
         let mut modified_fields = false;
         if should_bind {
-          let mut changed = false;
+          let mut changed = clear_independent_proxy(acc);
+          modified_fields = changed;
           if !was_bound {
             acc.proxy_pool_id = Some(resolved_id.clone());
             acc.proxy_pool_node_id = None;
-            acc.proxy_url = None;
             if acc.timezone.is_none() {
               acc.timezone = timezone.clone();
             }
@@ -1900,10 +1934,7 @@ impl SessionManager {
           #[cfg(desktop)]
           {
             // Desktop removal is explicitly reviewed as a return to system networking.
-            acc.proxy_url = None;
-            acc.proxy_via_relay = false;
-            acc.proxy_relay_url = None;
-            acc.proxy_skip_system_proxy = false;
+            clear_independent_proxy(acc);
           }
           acc.proxy_pool_id = None;
           acc.proxy_pool_node_id = None;
@@ -2203,6 +2234,8 @@ impl SessionManager {
       return Err("启用前置线路中转时，请选择代理池节点或填写有效代理地址".to_string());
     }
 
+    #[cfg(desktop)]
+    self.refresh_muse_web_tasks(app).await;
     let snap = {
       let mut locked = self.inner.lock().await;
       if let Some(ref pid) = clean_pool_id {
@@ -2229,6 +2262,9 @@ impl SessionManager {
       let prev = locked.store.settings.relay_proxy.clone();
       #[cfg(desktop)]
       for account in locked.store.accounts.iter().filter(|a| a.proxy_via_relay) {
+        if account.provider_id.is_muse() && muse_route::switching(&account.uuid) {
+          return Err("账号网络正在切换，请稍后再保存中转设置。".into());
+        }
         self.ensure_route_change_idle(&locked, account)?;
       }
       locked.store.settings.relay_proxy = next_cfg;

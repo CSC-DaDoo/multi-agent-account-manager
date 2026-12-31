@@ -4,14 +4,16 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OpenKind {
   Switch(u64), Attach(u64), Group, Extra, Manual, Hover, Startup, Refill,
+  RestoreForeground(u64), Restore,
 }
 
 impl OpenKind {
   fn automatic(self) -> bool {
-    matches!(self, Self::Startup | Self::Refill | Self::Hover)
+    matches!(self, Self::Startup | Self::Refill | Self::Hover | Self::Restore | Self::RestoreForeground(_))
   }
 
   fn enabled(self, settings: &crate::storage::MuseWarmSettings, uuid: &str) -> bool {
+    if matches!(self, Self::RestoreForeground(_)) { return true; }
     if self.automatic() && settings.paused.iter().any(|s| s == uuid) { return false; }
     match self {
       Self::Hover => settings.hover,
@@ -177,7 +179,7 @@ impl SessionManager {
       self.refresh_muse_web_tasks(app).await;
       let mut state = self.inner.lock().await;
       state.muse_waiters.retain(|w| w.strong_count() > 0);
-      if let OpenKind::Switch(seq) | OpenKind::Attach(seq) = kind {
+      if let OpenKind::Switch(seq) | OpenKind::Attach(seq) | OpenKind::RestoreForeground(seq) = kind {
         if self.current_seq.load(Ordering::SeqCst) != seq { return Err("已取消先前的切换请求".into()); }
       }
       let account = state.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
@@ -187,7 +189,7 @@ impl SessionManager {
         || (matches!(kind, OpenKind::Extra) && (state.desktop_extra_blocked ||
             !state.desktop_extra_webviews.iter().any(|(k, ..)| k == key)))
         || (kind.automatic() && state.active_group_id.is_some())
-        || (!matches!(kind, OpenKind::Switch(_) | OpenKind::Attach(_) | OpenKind::Group) &&
+        || (!matches!(kind, OpenKind::Switch(_) | OpenKind::Attach(_) | OpenKind::Group | OpenKind::RestoreForeground(_)) &&
             (Self::uses_native_direct_stage(account) || account.auth_state != AuthState::Authenticated)) {
         return Err("账号或设置已变化，已取消排队".into());
       }
@@ -204,6 +206,9 @@ impl SessionManager {
           }
           return Ok(state);
         }
+        // A route restoration is opportunistic. A new user selection or a
+        // busy pool must not leave an old request waiting for a later slot.
+        Err(reason) if matches!(kind, OpenKind::Restore | OpenKind::RestoreForeground(_)) => return Err(reason.into()),
         Err(reason) => reason,
       };
       if start.elapsed().as_secs() >= max_seconds {
@@ -243,6 +248,18 @@ mod tests {
         assert!(manual.enabled(&settings, "a"));
       }
     }
+  }
+  #[test]
+  fn route_restoration_never_evicts_and_background_respects_pause() {
+    let mut prefs = crate::storage::MuseWarmSettings::default();
+    assert!(OpenKind::Restore.automatic());
+    assert!(OpenKind::RestoreForeground(8).automatic());
+    assert!(OpenKind::Restore.enabled(&prefs, "a"));
+    prefs.paused.push("a".into());
+    assert!(!OpenKind::Restore.enabled(&prefs, "a"));
+    assert!(OpenKind::RestoreForeground(8).enabled(&prefs, "a"));
+    assert!(!OpenKind::Manual.automatic());
+    assert!(OpenKind::Manual.enabled(&prefs, "a"));
   }
   #[test]
   fn only_explicit_web_idle_is_releasable() {

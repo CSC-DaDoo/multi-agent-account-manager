@@ -3250,9 +3250,29 @@ impl SessionManager {
     view_instance_id: u64,
     is_cold_start: bool,
   ) -> Result<ManagerSnapshot, String> {
+    self.open_desktop_session_checked(app, account, app_data_dir, expected_seq,
+      view_instance_id, is_cold_start, None).await
+  }
+
+  #[cfg(desktop)]
+  #[allow(clippy::too_many_arguments)]
+  pub(super) async fn open_desktop_session_checked(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account: AccountRecord,
+    app_data_dir: PathBuf,
+    expected_seq: u64,
+    view_instance_id: u64,
+    is_cold_start: bool,
+    restore: Option<&LoginVersion>,
+  ) -> Result<ManagerSnapshot, String> {
     let parsed_uuid = Uuid::parse_str(&account.uuid).map_err(|e| format!("非法 UUID: {e}"))?;
     let profile_dir = app_data_dir.join("profiles").join(&account.uuid);
 
+    #[cfg(windows)]
+    if restore.is_some() && !profile_dir.is_dir() {
+      return Err("原网页资料目录已变化，已取消恢复。".into());
+    }
     #[cfg(windows)]
     if is_cold_start && !profile_dir.exists() {
       let mut locked = self.inner.lock().await;
@@ -3263,18 +3283,24 @@ impl SessionManager {
     let _ = is_cold_start;
 
     #[cfg(windows)]
-    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
+    if restore.is_none() {
+      std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
+    }
 
     let webview_label = format!("account-{view_instance_id}");
     let alive_flag = Arc::new(AtomicBool::new(true));
     let load_gen = Arc::new(AtomicU64::new(0));
     let key = AccountKey {
-      provider_id: account.provider_id,
+      provider_id: account.provider_id.clone(),
       uuid: account.uuid.clone(),
     };
 
     let loading_snap = {
-      let mut locked = self.admit_muse_view(app, &key, OpenKind::Attach(expected_seq)).await?;
+      let kind = if restore.is_some() { OpenKind::RestoreForeground(expected_seq) } else { OpenKind::Attach(expected_seq) };
+      let mut locked = self.admit_muse_view(app, &key, kind).await?;
+      if let Some(stamp) = restore {
+        self.check_route_restore(&locked, &key, &account, stamp, Some(expected_seq))?;
+      }
       if key.provider_id.is_muse() && locked.warm_pool.contains_key(&key) {
         return Err("网页已在其他位置打开，请重新选择账号".to_string());
       }
@@ -3693,8 +3719,19 @@ impl SessionManager {
     account: AccountRecord,
     kind: OpenKind,
   ) -> Result<Option<(u64, tokio::sync::watch::Receiver<Result<bool, String>>)>, String> {
+    self.prewarm_desktop_account_checked(app, account, kind, None).await
+  }
+
+  #[cfg(desktop)]
+  pub(super) async fn prewarm_desktop_account_checked(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    account: AccountRecord,
+    kind: OpenKind,
+    restore: Option<&LoginVersion>,
+  ) -> Result<Option<(u64, tokio::sync::watch::Receiver<Result<bool, String>>)>, String> {
     let key = AccountKey {
-      provider_id: account.provider_id,
+      provider_id: account.provider_id.clone(),
       uuid: account.uuid.clone(),
     };
     if !key.provider_id.is_muse() { return Err("仅支持 Muse 网页".into()); }
@@ -3704,7 +3741,11 @@ impl SessionManager {
     let profile_dir = app_data_dir.join("profiles").join(&account.uuid);
 
     #[cfg(windows)]
-    std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
+    if restore.is_none() {
+      std::fs::create_dir_all(&profile_dir).map_err(|e| format!("创建资料目录失败: {e}"))?;
+    } else if !profile_dir.is_dir() {
+      return Err("原网页资料目录已变化，已取消恢复。".into());
+    }
 
     let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
     let webview_label = format!("account-{view_instance_id}");
@@ -3713,6 +3754,9 @@ impl SessionManager {
 
     let readiness = {
       let mut locked = self.admit_muse_view(app, &key, kind).await?;
+      if let Some(stamp) = restore {
+        self.check_route_restore(&locked, &key, &account, stamp, None)?;
+      }
       if let Some(entry) = locked.warm_pool.get(&key) {
         return Ok(Some((entry.view_instance_id, entry.readiness.subscribe())));
       }

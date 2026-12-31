@@ -75,6 +75,22 @@ fn matches_restore_target(expected: &AccountRecord, current: &AccountRecord) -> 
 }
 
 impl SessionManager {
+  // The foreground view must be able to return without closing another page.
+  // Test the proposed binding, not the old account still stored in state.
+  pub(super) fn check_foreground_route(
+    state: &InnerState, key: &AccountKey, proposed: &AccountRecord,
+  ) -> Result<(), String> {
+    if state.store.settings.isolate_same_proxy_keep_alive {
+      let group = Self::normalized_proxy_group(&state.store, proposed);
+      if state.warm_pool.keys().any(|other|
+        other != key && Self::proxy_group_for_key(state, other) == group)
+      {
+        return Err("目标代理已有驻留网页。请先释放该网页或换用其他节点，原网络未修改。".into());
+      }
+    }
+    Ok(())
+  }
+
   pub(super) fn route_tasks_locked(&self, state: &InnerState, key: &AccountKey) -> Result<Vec<RouteTask>, String> {
     let mut tasks = Vec::new();
     if state.desktop_extra_webviews.iter().any(|(k,..)| k == key) {
@@ -182,12 +198,13 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let previous = locked.store.accounts[index].clone();
     let key = AccountKey { provider_id: previous.provider_id.clone(), uuid: previous.uuid.clone() };
+    let active = locked.active_slot.as_ref().is_some_and(|s| s.account_key == key) && !Self::uses_native_direct_stage(&previous);
+    if active { Self::check_foreground_route(&locked, &key, &next)?; }
     let transition = Transition::start(&key.uuid)?;
     let mut accounts = locked.store.accounts.clone();
     accounts[index] = next.clone();
     let pools = locked.store.proxy_pools.clone();
     let relay = locked.store.settings.relay_proxy.clone();
-    let active = locked.active_slot.as_ref().is_some_and(|s| s.account_key == key) && !Self::uses_native_direct_stage(&previous);
     let restore_background = !active && locked.warm_pool.contains_key(&key)
       && !Self::uses_native_direct_stage(&previous) && previous.auth_state == AuthState::Authenticated;
     let reopen = if active {
@@ -230,6 +247,9 @@ impl SessionManager {
         return Err("检查期间配置已更改，请重新打开编辑页。".into());
       }
       self.ensure_route_change_idle(&state, current)?;
+      if reopen.is_some_and(|seq| self.current_seq.load(Ordering::SeqCst) == seq) {
+        Self::check_foreground_route(&state, &key, &next)?;
+      }
       let mut applied = current.clone();
       if applied.video_quota_cooldown_kind.as_deref() == Some("region") {
         applied.video_quota_cooldown_until_ms = None;

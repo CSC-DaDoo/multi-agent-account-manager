@@ -3660,6 +3660,75 @@
 
   #[cfg(desktop)]
   #[tokio::test]
+  async fn pinned_cold_pages_prefer_free_routes_and_lightweight_is_not_a_web_view() {
+    let dir = std::env::temp_dir().join(format!("muse-warm-pins-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = SessionManager::new(dir.clone());
+    let mut state = mgr.inner.lock().await;
+    for i in 0..3 {
+      let mut account = make_test_account(ProviderId::muse(), &Uuid::new_v4().to_string(), "test");
+      account.auth_state = AuthState::Authenticated;
+      account.lightweight_chat = i == 2;
+      account.proxy_url = Some(format!("http://127.0.0.1:{}", if i == 0 { 8081 } else { 8082 }));
+      state.store.accounts.push(account);
+    }
+    let ids: Vec<_> = state.store.accounts.iter().map(|a| a.uuid.clone()).collect();
+    state.store.settings.isolate_same_proxy_keep_alive = true;
+    state.store.settings.muse_warm.pinned = vec![ids[1].clone()];
+    let k = AccountKey { provider_id: ProviderId::muse(), uuid: ids[2].clone() };
+    state.active_slot = Some(ActiveSessionSlot { account_key: k.clone(), view_instance_id: 7,
+      switch_seq: 1, committed: true });
+    let next = |s: &InnerState| SessionManager::next_cold_muse(s).map(|a| a.uuid.clone());
+    assert_eq!(next(&state), Some(ids[1].clone()));
+    state.store.accounts[2].lightweight_chat = false;
+    state.warm_pool.insert(k.clone(), test_warm_entry(&k, 7));
+    assert_eq!(next(&state), Some(ids[0].clone()));
+    state.store.settings.muse_warm.paused.push(ids[0].clone());
+    assert_eq!(next(&state), Some(ids[1].clone()));
+    state.store.settings.muse_warm.paused.push(ids[1].clone());
+    assert_eq!(next(&state), None);
+    drop(state);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
+  async fn foreground_network_change_validates_new_binding_before_closing_the_view() {
+    let dir = std::env::temp_dir().join(format!("muse-route-check-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mgr = SessionManager::new(dir.clone());
+    let mut state = mgr.inner.lock().await;
+    let a = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let b = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let mut first = make_test_account(a.provider_id.clone(), &a.uuid, "A");
+    let mut second = make_test_account(b.provider_id.clone(), &b.uuid, "B");
+    first.proxy_url = Some("http://127.0.0.1:8081".into());
+    second.proxy_url = Some("http://127.0.0.1:8082".into());
+    state.store.accounts.extend([first.clone(), second.clone()]);
+    state.store.settings.isolate_same_proxy_keep_alive = true;
+    state.warm_pool.insert(a.clone(), test_warm_entry(&a, 1));
+    state.warm_pool.insert(b.clone(), test_warm_entry(&b, 2));
+    let check = SessionManager::check_foreground_route;
+    assert!(check(&state, &a, &first).is_ok());
+    let mut proposed = first.clone();
+    proposed.proxy_url = second.proxy_url;
+    assert!(check(&state, &a, &proposed).is_err());
+    assert_eq!(state.warm_pool.len(), 2);
+    assert_eq!(state.store.accounts[0].proxy_url, first.proxy_url);
+    assert!(!muse_route::paused(&a.uuid));
+    state.store.settings.isolate_same_proxy_keep_alive = false;
+    assert!(check(&state, &a, &proposed).is_ok());
+    state.store.settings.isolate_same_proxy_keep_alive = true;
+    state.warm_pool.remove(&b);
+    assert!(check(&state, &a, &proposed).is_ok());
+    drop(state);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+
+  #[cfg(desktop)]
+  #[tokio::test]
   async fn muse_idle_timeout_floor_and_foreground_are_independent() {
     let dir = std::env::temp_dir().join(format!("muse-idle-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();

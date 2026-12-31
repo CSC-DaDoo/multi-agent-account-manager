@@ -3895,6 +3895,40 @@ impl SessionManager {
   }
 
   #[cfg(desktop)]
+  pub(super) fn next_cold_muse(state: &InnerState) -> Option<&AccountRecord> {
+    let settings = &state.store.settings;
+    let prefs = &settings.muse_warm;
+    let mut occupied = HashSet::new();
+    if settings.isolate_same_proxy_keep_alive {
+      occupied.extend(state.warm_pool.keys().map(|key| Self::proxy_group_for_key(state, key)));
+      if let Some(slot) = &state.active_slot {
+        if let Some(acc) = state.store.accounts.iter().find(|a| a.uuid == slot.account_key.uuid
+            && a.provider_id == slot.account_key.provider_id) {
+          if !Self::uses_native_direct_stage(acc) {
+            occupied.insert(Self::normalized_proxy_group(&state.store, acc));
+          }
+        }
+      }
+    }
+    // Prefer a free route before considering a same-proxy waiter. Within
+    // each group take pinned pages first and preserve the account list order.
+    state.store.accounts.iter().filter_map(|a| {
+      if !a.provider_id.is_muse() || a.lightweight_chat || a.auth_state != AuthState::Authenticated
+        || prefs.paused.contains(&a.uuid)
+        || !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
+        return None;
+      }
+      let key = AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() };
+      if state.warm_pool.contains_key(&key) || state.store.pending_cleanup.contains(&key)
+        || state.prewarm_failed.contains(&key) {
+        return None;
+      }
+      let busy = !occupied.is_empty() && occupied.contains(&Self::normalized_proxy_group(&state.store, a));
+      Some(((busy, !prefs.pinned.contains(&a.uuid)), a))
+    }).min_by_key(|(rank, _)| *rank).map(|(_, a)| a)
+  }
+
+  #[cfg(desktop)]
   pub(super) fn prewarm_next_for_trigger(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -3916,48 +3950,7 @@ impl SessionManager {
         {
           None
         } else {
-          let isolate_same_proxy = locked.store.settings.isolate_same_proxy_keep_alive;
-          let occupied_proxy_groups: HashSet<(ProviderId, String)> = if isolate_same_proxy {
-            let mut set: HashSet<(ProviderId, String)> = locked
-              .warm_pool
-              .keys()
-              .map(|k| Self::proxy_group_for_key(&locked, k))
-              .collect();
-            if let Some(slot) = &locked.active_slot {
-              set.insert(Self::proxy_group_for_key(&locked, &slot.account_key));
-            }
-            set
-          } else {
-            HashSet::new()
-          };
-          let is_eligible_cold = |a: &&AccountRecord| {
-            if !a.provider_id.is_muse() || a.lightweight_chat || a.auth_state != AuthState::Authenticated
-              || prefs.paused.contains(&a.uuid)
-            {
-              return false;
-            }
-            if !resolve_provider(&a.provider_id).is_some_and(|s| s.info.enabled) {
-              return false;
-            }
-            let k = AccountKey {
-              provider_id: a.provider_id.clone(),
-              uuid: a.uuid.clone(),
-            };
-            !locked.warm_pool.contains_key(&k)
-              && !locked.store.pending_cleanup.contains(&k)
-              && !locked.prewarm_failed.contains(&k)
-              && (!isolate_same_proxy
-                || !occupied_proxy_groups.contains(&Self::normalized_proxy_group(&locked.store, a)))
-          };
-          locked.store.accounts.iter().find(is_eligible_cold).or_else(|| {
-            // A same-proxy page can leave while an automatic request is waiting.
-            locked.store.accounts.iter().find(|a| {
-              let k = AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() };
-              a.provider_id.is_muse() && !a.lightweight_chat && a.auth_state == AuthState::Authenticated
-                && !prefs.paused.contains(&a.uuid) && !locked.warm_pool.contains_key(&k)
-                && !locked.store.pending_cleanup.contains(&k) && !locked.prewarm_failed.contains(&k)
-            })
-          }).cloned()
+          Self::next_cold_muse(&locked).cloned()
         }
       };
 

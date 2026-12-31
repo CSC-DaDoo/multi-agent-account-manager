@@ -1,5 +1,212 @@
 use super::*;
 
+#[cfg(windows)]
+struct MuseModeChange {
+  key: AccountKey,
+  login: LoginVersion,
+  previous_url: Option<String>,
+  next_url: Option<String>,
+}
+
+#[cfg(windows)]
+impl MuseModeChange {
+  fn apply(&self, state: &mut InnerState, rollback: bool) {
+    if let Some(account) = state.store.accounts.iter_mut()
+      .find(|a| a.provider_id == self.key.provider_id && a.uuid == self.key.uuid) {
+      account.lightweight_chat = rollback;
+      let url = if rollback { &self.previous_url } else { &self.next_url };
+      if let Some(url) = url {
+        state.pending_open_urls.insert(self.key.clone(), url.clone());
+      } else {
+        state.pending_open_urls.remove(&self.key);
+      }
+    }
+  }
+}
+
+#[derive(PartialEq, Eq)]
+struct MuseHistoryTarget {
+  topic: Option<String>,
+  session: Option<String>,
+  user_id: String,
+  prompt: String,
+  reply: GroupChatMessage,
+}
+
+impl MuseHistoryTarget {
+  fn find(chats: &[CueDirectChatRecord], key: &AccountKey, id: &str) -> Option<Self> {
+    if id.trim().is_empty() { return None; }
+    let mut chats = chats.iter().filter(|c| c.provider_id.as_ref() == Some(&key.provider_id)
+      && c.account_uuid == key.uuid);
+    let chat = chats.next()?;
+    if chats.next().is_some() { return None; }
+    let mut found = None;
+    let topics = std::iter::once((&chat.messages, chat.active_topic_id.as_ref(), &chat.thread_url, false))
+      .chain(chat.archived_topics.iter().map(|t| (&t.messages, Some(&t.id), &t.thread_url, true)));
+    for (messages, topic, url, archived) in topics {
+      for (i, reply) in messages.iter().enumerate().filter(|(_, m)| m.id == id) {
+        if found.is_some() || reply.role != "assistant" || reply.sender.as_ref() != Some(key)
+          || !matches!(reply.status, GroupReplyStatus::Error | GroupReplyStatus::Done)
+          || reply.pending_approval.is_some() { return None; }
+        let user = messages.get(i.checked_sub(1)?)?;
+        let prompt = user.content.trim();
+        if user.role != "user" || user.id.trim().is_empty() || prompt.is_empty()
+          || (!user.targets.is_empty() && !user.targets.contains(key))
+          || reply.reply_to_id.as_ref().is_some_and(|v| v != &user.id)
+          || reply.task.as_ref().is_some_and(|t| t.user_msg_id != user.id)
+          || messages.iter().filter(|m| m.role == "user" && m.content.trim() == prompt).count() != 1 {
+          return None;
+        }
+        let session = match url.as_deref() {
+          Some(raw) => Some(crate::protocol_muse::parse_muse_session_id_from_thread_url(raw)?),
+          None if !archived && chat.archived_topics.is_empty() => None,
+          None => return None,
+        };
+        found = Some(Self { topic: topic.cloned(), session, user_id: user.id.clone(),
+          prompt: prompt.to_owned(), reply: reply.clone() });
+      }
+    }
+    found
+  }
+
+  fn recovery(&self, text: String, incoming: Vec<GroupMediaAttachment>)
+    -> Option<(Option<String>, Option<Vec<GroupMediaAttachment>>, bool)> {
+    let mut media = self.reply.media.clone();
+    for item in incoming {
+      let present = |v: &Option<String>| v.as_deref().is_some_and(|s| !s.trim().is_empty());
+      if item.url.trim().is_empty() && !present(&item.local_path) && !present(&item.sync_blob_sha256) {
+        continue;
+      }
+      let duplicate = media.iter_mut().find(|m| m.kind == item.kind &&
+        ((!item.url.trim().is_empty() && m.url == item.url)
+          || (present(&item.local_path) && m.local_path == item.local_path)
+          || (present(&item.sync_blob_sha256) && m.sync_blob_sha256 == item.sync_blob_sha256)));
+      if let Some(existing) = duplicate {
+        if !present(&existing.local_path) && present(&item.local_path) {
+          existing.local_path = item.local_path;
+        }
+      } else {
+        media.push(item);
+      }
+    }
+    let video = media.iter().any(|m| m.kind == "video")
+      && !self.reply.media.iter().any(|m| m.kind == "video");
+    let changed = media != self.reply.media;
+    // Longer text is not a completion receipt, especially for asynchronous video.
+    if self.reply.status == GroupReplyStatus::Error
+      && (!changed || (crate::protocol_muse::is_likely_muse_video_prompt(&self.prompt) && !video)) {
+      return None;
+    }
+    let previous = self.reply.content.trim();
+    let content = (text.trim().starts_with(previous) && text.trim() != previous).then_some(text);
+    if !changed && content.is_none() { return None; }
+    Some((content, changed.then_some(media), video))
+  }
+}
+
+#[cfg(test)]
+mod muse_recovery_tests {
+  use super::*;
+  use serde_json::json;
+
+  fn chat() -> (AccountKey, CueDirectChatRecord) {
+    let key = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let chat = serde_json::from_value(json!({
+      "providerId":"muse", "accountUuid":key.uuid, "threadUrl":"muse://session/one",
+      "messages":[{"id":"u","role":"user","content":"生成视频"},
+        {"id":"a","role":"assistant","sender":key,"status":"error",
+         "media":[{"kind":"image","url":"https://example.org/1"}]}]
+    })).unwrap();
+    (key, chat)
+  }
+
+  #[test]
+  fn recovery_requires_a_unique_local_turn_and_its_own_topic() {
+    let (key, mut chat) = chat();
+    let find = |c: &CueDirectChatRecord, id: &str| MuseHistoryTarget::find(std::slice::from_ref(c), &key, id);
+    assert!(find(&chat, "missing").is_none());
+    assert!(find(&chat, "u").is_none());
+    let original = find(&chat, "a").unwrap();
+    let mut duplicate = chat.messages[0].clone();
+    duplicate.id = "u2".into();
+    chat.messages.push(duplicate);
+    assert!(find(&chat, "a").is_none());
+    chat.messages.pop();
+    chat.archived_topics.push(serde_json::from_value(json!({
+      "id":"archived","title":"prev","threadUrl":"muse://session/two","messages":chat.messages
+    })).unwrap());
+    assert!(find(&chat, "a").is_none());
+    chat.messages.clear();
+    let archived = find(&chat, "a").unwrap();
+    assert_eq!(archived.session.as_deref(), Some("two"));
+    assert!(original != archived);
+    chat.archived_topics[0].messages[0].content.clear();
+    assert!(find(&chat, "a").is_none());
+  }
+
+  #[test]
+  fn recovery_preserves_error_and_old_attachments_until_real_media_arrives() {
+    let (key, chat) = chat();
+    let mut target = MuseHistoryTarget::find(&[chat], &key, "a").unwrap();
+    let old = target.reply.media[0].clone();
+    assert!(target.recovery("still generating".into(), vec![old.clone()]).is_none());
+    let mut video = old.clone();
+    video.url = "https://example.org/2".into();
+    assert!(target.recovery("new thumbnail".into(), vec![video.clone()]).is_none());
+    video.kind = "video".into();
+    let (_, items, recovered) = target.recovery(String::new(), vec![video.clone(), video.clone()]).unwrap();
+    assert!(recovered);
+    assert_eq!(items.unwrap(), vec![old, video]);
+    target.reply.status = GroupReplyStatus::Done;
+    target.reply.content = "first".into();
+    assert!(target.recovery("unrelated longer text".into(), vec![]).is_none());
+    assert!(target.recovery("first response".into(), vec![]).is_some());
+  }
+
+  #[cfg(windows)]
+  #[tokio::test]
+  async fn mode_preflight_keeps_lightweight_when_five_pages_are_busy() {
+    let dir = std::env::temp_dir().join(format!("muse-mode-{}", Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let mgr = SessionManager::new(dir.clone());
+    let mut state = mgr.inner.lock().await;
+    let (key, _) = chat();
+    state.store.accounts.push(serde_json::from_value(json!({
+      "providerId":"muse", "uuid":key.uuid, "alias":"A", "createdAtMs":1,
+      "authState":AuthState::Authenticated, "lightweightChat":true
+    })).unwrap());
+    state.store.settings.max_warm_desktop_views = 5;
+    state.store.settings.isolate_same_proxy_keep_alive = false;
+    for id in 1..=5 {
+      let (other, _) = chat();
+      state.warm_pool.insert(other.clone(), WarmDesktopEntry {
+        web_task: Some("网页生成中"), pending_downloads: Default::default(),
+        account_key: other, view_instance_id: id, webview_label: format!("task-{id}"),
+        popup_label: None, popup_lease: None, paint_ready: true,
+        readiness: tokio::sync::watch::channel(Ok(true)).0, staged_painted: true, navigation_reached: true,
+        load_gen: Arc::new(AtomicU64::new(1)), last_url: None, captured_identity_hint: None,
+        watcher_running: false, probe_notify: Arc::new(tokio::sync::Notify::new()), last_used_ms: 1,
+        proxy_timeout_deadline_ms: 0, alive_flag: Arc::new(AtomicBool::new(true)),
+        suspended: Arc::new(AtomicBool::new(false)),
+      });
+    }
+    assert!(SessionManager::admission_plan(&state, &key, OpenKind::Switch(1)).is_ok());
+    assert!(SessionManager::preflight_muse_web_mode(&state, &key, 1).unwrap_err().contains("预热池已满"));
+    assert_eq!(state.warm_pool.len(), 5);
+    assert!(state.store.accounts[0].lightweight_chat);
+    let change = MuseModeChange { key: key.clone(), login: SessionManager::login_version(&state, &key),
+      previous_url: Some("old".into()), next_url: Some("new".into()) };
+    change.apply(&mut state, false);
+    assert!(!state.store.accounts[0].lightweight_chat);
+    change.apply(&mut state, true);
+    assert!(state.store.accounts[0].lightweight_chat);
+    assert_eq!(state.pending_open_urls[&key], "old");
+    drop(state);
+    drop(mgr);
+    let _ = std::fs::remove_dir_all(dir);
+  }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ResolvedBrainTarget {
   Protocol {
@@ -1784,6 +1991,151 @@ impl SessionManager {
     }
   }
 
+  #[cfg(windows)]
+  fn preflight_muse_web_mode(state: &InnerState, key: &AccountKey, seq: u64) -> Result<(), String> {
+    let account = state.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+      .ok_or("账号不存在")?;
+    if !state.conflicts.is_empty() || state.store.pending_cleanup.contains(key) {
+      return Err("账号资料正在清理或存在冲突，已保留轻量模式".into());
+    }
+    Self::resolve_account_effective_proxy(&state.store, account)?;
+    // Switch treats an authenticated lightweight account as requiring no slot.
+    // Attach evaluates the actual web slot without evicting any page.
+    Self::admission_plan(state, key, OpenKind::Attach(seq))
+      .map_err(|reason| format!("{reason}，已保留轻量模式"))?;
+    if !state.warm_pool.contains_key(key) && !state.app_data_dir.join("profiles").join(&key.uuid).is_dir() {
+      return Err("原网页资料目录缺失，已保留轻量模式".into());
+    }
+    Ok(())
+  }
+
+  #[cfg(windows)]
+  async fn enable_muse_web_mode(
+    self: &Arc<Self>, app: &AppHandle, only: Option<&AccountKey>,
+  ) -> Result<ManagerSnapshot, String> {
+    self.refresh_muse_web_tasks(app).await;
+    let mut state = self.inner.lock().await;
+    let targets = state.store.accounts.iter().filter(|a| a.provider_id.is_muse()
+      && only.is_none_or(|key| key.uuid == a.uuid)).collect::<Vec<_>>();
+    if only.is_some() && targets.is_empty() { return Err("未找到对应的账号记录".into()); }
+    let changes = targets.into_iter().filter(|a| a.lightweight_chat).map(|a| {
+      let key = AccountKey { provider_id: a.provider_id.clone(), uuid: a.uuid.clone() };
+      let previous_url = state.pending_open_urls.get(&key).cloned();
+      let next_url = state.store.cue_direct_chats.iter().find(|c|
+        c.provider_id.as_ref() == Some(&key.provider_id) && c.account_uuid == key.uuid)
+        .and_then(|c| c.thread_url.clone()).filter(|url| Self::is_direct_thread_url(&key.provider_id, url))
+        .or_else(|| previous_url.clone());
+      MuseModeChange { login: Self::login_version(&state, &key), key, previous_url, next_url }
+    }).collect::<Vec<_>>();
+    if changes.is_empty() { return Ok(Self::snapshot_from_locked(&state)); }
+    let seq = self.current_seq.load(Ordering::SeqCst);
+    let active = state.active_slot.as_ref().filter(|s| state.active_group_id.is_none()
+      && changes.iter().any(|change| change.key == s.account_key))
+      .map(|s| (s.account_key.clone(), s.view_instance_id, s.switch_seq, s.committed));
+    if let Some((key, _, slot_seq, _)) = &active {
+      if *slot_seq != seq { return Err("正在切换账号，请稍后再试".into()); }
+      Self::preflight_muse_web_mode(&state, key, seq)?;
+    }
+    for change in &changes { change.apply(&mut state, false); }
+    if let Err(err) = state.persist_metadata() {
+      for change in &changes { change.apply(&mut state, true); }
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    let Some((key, previous_view, _, committed)) = active else {
+      state.notice = Some(format!("已将 {} 个账号切回网页端模式", changes.len()));
+      let snap = Self::snapshot_from_locked(&state);
+      drop(state);
+      self.emit_snapshot(app, &snap);
+      return Ok(snap);
+    };
+    drop(state);
+    let result = if self.current_seq.load(Ordering::SeqCst) == seq {
+      self.switch_account_internal(app, key.clone(), true).await
+    } else {
+      return Ok(self.get_snapshot().await);
+    };
+    let mut state = self.inner.lock().await;
+    let now = self.current_seq.load(Ordering::SeqCst);
+    if now != seq.wrapping_add(1) || state.active_group_id.is_some()
+      || state.active_slot.as_ref().is_some_and(|s| s.account_key != key) {
+      return Ok(Self::snapshot_from_locked(&state));
+    }
+    if let Some(entry) = state.warm_pool.get(&key).filter(|entry| result.is_ok()
+      && state.active_slot.as_ref().is_some_and(|s| s.switch_seq == now
+        && entry.view_instance_id == s.view_instance_id)) {
+      // The native view is attached after switch_account_internal returns.
+      // Observe the existing readiness signal without delaying the UI.
+      let mut ready = entry.readiness.subscribe();
+      let view = entry.view_instance_id;
+      let snapshot = Self::snapshot_from_locked(&state);
+      if !matches!(*ready.borrow(), Ok(true)) {
+        let mgr = Arc::clone(self);
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+          let failure = loop {
+            match ready.borrow_and_update().clone() {
+              Ok(true) => return,
+              Err(message) => break message,
+              Ok(false) => {}
+            }
+            if ready.changed().await.is_err() { return; }
+          };
+          let mut state = mgr.inner.lock().await;
+          if mgr.current_seq.load(Ordering::SeqCst) != now || state.active_group_id.is_some()
+            || state.active_slot.as_ref().is_some_and(|s| s.account_key != key
+              || s.switch_seq != now || s.view_instance_id != view)
+            || state.warm_pool.get(&key).is_some_and(|e| e.view_instance_id != view
+              || e.readiness.borrow().is_ok() || e.popup_label.is_some())
+            || !Self::mode_rollback_allowed(&state, &changes) { return; }
+          mgr.discard_desktop_view_locked(&app, &mut state, &key, view, failure.clone());
+          let restored = ActiveSessionSlot {
+            account_key: key, view_instance_id: previous_view, switch_seq: now, committed,
+          };
+          state.notice = Some(match mgr.rollback_web_mode(&app, &mut state, restored, &changes) {
+            Ok(()) => format!("{failure}。已恢复轻量模式。"),
+            Err(e) => format!("{failure}。轻量模式回退写盘失败：{e}"),
+          });
+          let snap = Self::snapshot_from_locked(&state);
+          drop(state);
+          mgr.emit_snapshot(&app, &snap);
+        });
+      }
+      return Ok(snapshot);
+    }
+    let error = result.err().or_else(|| state.notice.clone()).unwrap_or_else(|| "网页打开失败".into());
+    if Self::mode_rollback_allowed(&state, &changes) {
+      let restored = ActiveSessionSlot {
+        account_key: key, view_instance_id: previous_view, switch_seq: now, committed,
+      };
+      let saved = self.rollback_web_mode(app, &mut state, restored, &changes);
+      let snap = Self::snapshot_from_locked(&state);
+      drop(state);
+      self.emit_snapshot(app, &snap);
+      saved.map_err(|e| format!("{error}。轻量模式回退写盘失败：{e}"))?;
+    }
+    Err(error)
+  }
+
+  #[cfg(windows)]
+  fn mode_rollback_allowed(state: &InnerState, changes: &[MuseModeChange]) -> bool {
+    changes.iter().all(|c| Self::same_login(state, &c.key, &c.login)
+      && state.store.accounts.iter().any(|a| a.provider_id == c.key.provider_id && a.uuid == c.key.uuid
+        && !a.lightweight_chat))
+  }
+
+  #[cfg(windows)]
+  fn rollback_web_mode(&self, app: &AppHandle, state: &mut InnerState, slot: ActiveSessionSlot,
+    changes: &[MuseModeChange]) -> Result<(), String> {
+    for change in changes { change.apply(state, true); }
+    self.active_view_id.store(slot.view_instance_id, Ordering::SeqCst);
+    state.active_slot = Some(slot);
+    Self::apply_desktop_layout_locked(app, state);
+    state.persist_metadata()?;
+    self.mark_store_dirty();
+    Ok(())
+  }
+
   pub async fn set_account_lightweight_chat(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -1865,6 +2217,8 @@ impl SessionManager {
     };
     #[cfg(desktop)]
     if enabled && key.provider_id.is_muse() { self.refresh_muse_web_tasks(app).await; }
+    #[cfg(windows)]
+    if !enabled && key.provider_id.is_muse() { return self.enable_muse_web_mode(app, Some(&key)).await; }
     let (is_active, is_authed, snap) = {
       let mut locked = self.inner.lock().await;
       let idx = locked
@@ -1980,6 +2334,8 @@ impl SessionManager {
     app: &AppHandle,
     enabled: bool,
   ) -> Result<ManagerSnapshot, String> {
+    #[cfg(windows)]
+    if !enabled { return self.enable_muse_web_mode(app, None).await; }
     #[cfg(desktop)]
     if enabled { self.refresh_muse_web_tasks(app).await; }
     let (changed_count, need_switch_key, snap) = {
@@ -1995,7 +2351,7 @@ impl SessionManager {
       let mut target_keys: Vec<(ProviderId, String)> = Vec::new();
       let mut changed_count = 0usize;
       for acc in &mut locked.store.accounts {
-        if !acc.provider_id.is_muse() && !acc.provider_id.is_hark() {
+        if !acc.provider_id.is_muse() && (cfg!(desktop) || !acc.provider_id.is_hark()) {
           continue;
         }
         target_keys.push((acc.provider_id.clone(), acc.uuid.clone()));
@@ -2079,7 +2435,7 @@ impl SessionManager {
           .active_slot
           .as_ref()
           .map(|s| s.account_key.clone())
-          .filter(|k| k.provider_id.is_muse() || k.provider_id.is_hark())
+          .filter(|k| k.provider_id.is_muse() || (!cfg!(desktop) && k.provider_id.is_hark()))
       } else {
         None
       };
@@ -2109,8 +2465,34 @@ impl SessionManager {
     pending_approval: Option<Option<DirectApprovalRequest>>,
     persist: bool,
   ) {
+    self.update_direct_reply_checked(app, provider_id, account_uuid, msg_id, status, content,
+      error, media, thread_url, pending_approval, persist, None).await;
+  }
+
+  #[allow(clippy::too_many_arguments)]
+  async fn update_direct_reply_checked(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    msg_id: &str,
+    status: GroupReplyStatus,
+    content: Option<String>,
+    error: Option<Option<String>>,
+    media: Option<Vec<GroupMediaAttachment>>,
+    thread_url: Option<String>,
+    pending_approval: Option<Option<DirectApprovalRequest>>,
+    persist: bool,
+    recovery: Option<(&AccountKey, &LoginVersion, &MuseHistoryTarget)>,
+  ) -> bool {
     let (snap, notify_info) = {
       let mut locked = self.inner.lock().await;
+      if let Some((key, login, expected)) = recovery {
+        if !Self::same_login(&locked, key, login)
+          || MuseHistoryTarget::find(&locked.store.cue_direct_chats, key, msg_id).as_ref() != Some(expected) {
+          return false;
+        }
+      }
       let display_alias = locked
         .store
         .accounts
@@ -2148,7 +2530,7 @@ impl SessionManager {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == provider_id
           && c.account_uuid == account_uuid
       }) else {
-        return;
+        return false;
       };
       let new_thread_url = thread_url.filter(|s| !s.trim().is_empty());
       let crate::storage::CueDirectChatRecord {
@@ -2160,7 +2542,7 @@ impl SessionManager {
       let (msg, owner_thread_url): (&mut GroupChatMessage, &mut Option<String>) =
         if active_messages.iter().any(|m| m.id == msg_id) {
           let Some(m) = active_messages.iter_mut().find(|m| m.id == msg_id) else {
-            return;
+            return false;
           };
           (m, active_thread_url)
         } else {
@@ -2168,7 +2550,7 @@ impl SessionManager {
             .iter_mut()
             .find(|t| t.messages.iter().any(|m| m.id == msg_id))
           else {
-            return;
+            return false;
           };
           let crate::storage::DirectChatTopic {
             messages: topic_messages,
@@ -2176,7 +2558,7 @@ impl SessionManager {
             ..
           } = topic;
           let Some(m) = topic_messages.iter_mut().find(|m| m.id == msg_id) else {
-            return;
+            return false;
           };
           (m, topic_thread_url)
         };
@@ -2186,6 +2568,9 @@ impl SessionManager {
         && new_thread_url.is_none() && msg.note_actions.is_empty();
       if let Some(tu) = new_thread_url {
         *owner_thread_url = Some(tu);
+      }
+      if recovery.is_some() && status == GroupReplyStatus::Done {
+        if let Some(task) = msg.task.as_mut() { task.submission_unconfirmed = false; }
       }
       let prev_status = msg.status;
       msg.status = status;
@@ -2276,7 +2661,7 @@ impl SessionManager {
           let snapshot = Self::snapshot_from_locked(&locked);
           drop(locked);
           self.emit_snapshot(app, &snapshot);
-          return;
+          return false;
         }
       }
       if let Some((sync_msg, tid, with_media)) = direct_sync_item {
@@ -2306,7 +2691,7 @@ impl SessionManager {
       if let Some(text) = stream_text {
         let key = format!("direct:{}:{account_uuid}", provider_id.as_str());
         if Self::emit_stream_text(app, &key, msg_id, &text) {
-          return;
+          return false;
         }
       }
       (Self::snapshot_from_locked(&locked), notify_info)
@@ -2325,6 +2710,7 @@ impl SessionManager {
         )
         .await;
     }
+    true
   }
 
   pub async fn send_cue_direct_message(
@@ -2352,118 +2738,42 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, bound_thread_url, existing_content, existing_media_len, existing_status, inferred_prompt) = {
+    let (proxy_url, login, target, _in_flight) = {
       let locked = self.inner.lock().await;
-      let acc = locked
-        .store
-        .accounts
-        .iter()
-        .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
-        .ok_or_else(|| "未找到对应的 Muse 账号".to_string())?;
-      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, acc)?;
-      let chat_opt = locked.store.cue_direct_chats.iter().find(|c| {
-        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &key.provider_id
-          && c.account_uuid == key.uuid
-      });
-      let bound_thread_url = chat_opt.and_then(|c| c.thread_url.clone());
-      let (cur_txt, cur_media_len, cur_status, prev_user_prompt) = chat_opt
-        .and_then(|c| {
-          let idx = c.messages.iter().position(|m| m.id == assistant_msg_id)?;
-          let msg = &c.messages[idx];
-          let prev_u = c.messages[..idx]
-            .iter()
-            .rev()
-            .find(|m| m.role == "user")
-            .map(|m| m.content.clone());
-          Some((
-            msg.content.clone(),
-            msg.media.len(),
-            msg.status,
-            prev_u,
-          ))
-        })
-        .unwrap_or_else(|| (String::new(), 0, GroupReplyStatus::Done, None));
-      (
-        proxy_url,
-        bound_thread_url,
-        cur_txt,
-        cur_media_len,
-        cur_status,
-        prev_user_prompt,
-      )
+      let Some(target) = MuseHistoryTarget::find(&locked.store.cue_direct_chats, &key, assistant_msg_id)
+        else { return Ok(false); };
+      if prompt_hint.is_some_and(|hint| hint.trim() != target.prompt) { return Ok(false); }
+      let acc = locked.store.accounts.iter().find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+        .ok_or("未找到对应的 Muse 账号")?;
+      let login = Self::login_version(&locked, &key);
+      if !Self::same_login(&locked, &key, &login) { return Ok(false); }
+      (Self::resolve_account_effective_proxy(&locked.store, acc)?, login, target,
+       MuseInFlightGuard::enter(&self.in_flight_protocol_muse, key.clone()))
     };
     let cookie_header = self.read_protocol_cookie_header_for_key(app, &key).await?;
-    if cookie_header.trim().is_empty() {
-      return Err("缺少 Muse 登录 Cookie".to_string());
+    if cookie_header.trim().is_empty() { return Err("缺少 Muse 登录 Cookie".into()); }
+    {
+      let locked = self.inner.lock().await;
+      if !Self::same_login(&locked, &key, &login) { return Ok(false); }
     }
-    let session_id = bound_thread_url
-      .as_deref()
-      .and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url);
-    let hint = prompt_hint.or(inferred_prompt.as_deref());
-    let outcome = crate::protocol_muse::fetch_latest_muse_history_reply(
-      proxy_url.as_ref(),
-      &cookie_header,
-      session_id.as_deref(),
-      hint,
-    )
-    .await;
-    let crate::protocol_client::ProtocolOutcome::Ok(reply) = outcome else {
-      return Ok(false);
-    };
-    let (clean_text, cached_media) = self
-      .process_reply_text_and_media(
-        reply.text,
-        reply.media,
-        &key.provider_id,
-        proxy_url.as_ref(),
-        &cookie_header,
-      )
-      .await;
-    let has_new_media = !cached_media.is_empty() && cached_media.len() >= existing_media_len;
-    let has_better_text = clean_text.trim().chars().count() > existing_content.trim().chars().count()
-      && !clean_text.trim().is_empty();
-    let recovered_video = cached_media.iter().any(|m| m.kind == "video") && existing_media_len == 0;
-    if !has_new_media && !has_better_text {
-      return Ok(false);
-    }
-    let next_text = if has_better_text {
-      Some(clean_text)
-    } else {
-      None
-    };
-    let next_media = if !cached_media.is_empty() {
-      Some(cached_media)
-    } else {
-      None
-    };
-    let next_status = if matches!(existing_status, GroupReplyStatus::Error | GroupReplyStatus::Done) {
-      GroupReplyStatus::Done
-    } else {
-      existing_status
-    };
-    self
-      .update_direct_reply(
-        app,
-        &key.provider_id,
-        &key.uuid,
-        assistant_msg_id,
-        next_status,
-        next_text,
-        if next_status == GroupReplyStatus::Done {
-          Some(None)
-        } else {
-          None
-        },
-        next_media,
-        reply.thread_url,
-        None,
-        true,
-      )
-      .await;
-    if recovered_video {
-      self.record_muse_video_success(app, &key.uuid).await;
-    }
-    Ok(true)
+    let outcome = login.route.run(crate::protocol_muse::fetch_latest_muse_history_reply(
+      proxy_url.as_ref(), &cookie_header, target.session.as_deref(), Some(&target.prompt),
+    )).await?;
+    let crate::protocol_client::ProtocolOutcome::Ok(reply) = outcome else { return Ok(false); };
+    if reply.thread_url.as_deref().and_then(crate::protocol_muse::parse_muse_session_id_from_thread_url)
+      != target.session { return Ok(false); }
+    let (text, items) = login.route.run(self.process_reply_text_and_media(
+      reply.text, reply.media, &key.provider_id, proxy_url.as_ref(), &cookie_header,
+    )).await?;
+    let Some((content, media, video)) = target.recovery(text, items) else { return Ok(false); };
+    // The same lock verifies the original message and persists its update.
+    // Never rebind the topic to a URL inferred from a history response.
+    let applied = self.update_direct_reply_checked(
+      app, &key.provider_id, &key.uuid, assistant_msg_id, GroupReplyStatus::Done,
+      content, Some(None), media, None, None, true, Some((&key, &login, &target)),
+    ).await;
+    if applied && video { self.record_muse_video_success(app, &key.uuid).await; }
+    Ok(applied)
   }
 
   pub async fn send_direct_message(

@@ -39,7 +39,114 @@ fn pool_binding_clears_independent_route_and_keeps_the_pin() {
   assert!(!clear_independent_proxy(&mut account));
 }
 
+#[cfg(all(test, desktop))]
+#[tokio::test]
+async fn new_account_full_pool_keeps_five_pins_and_failed_setup_only_rolls_back_the_unused_add() {
+  let dir = std::env::temp_dir().join(format!("muse-add-{}", Uuid::new_v4()));
+  std::fs::create_dir(&dir).unwrap();
+  let mgr = SessionManager::new(dir.clone());
+  let mut state = mgr.inner.lock().await;
+  state.store.settings.max_warm_desktop_views = 5;
+  state.store.settings.isolate_same_proxy_keep_alive = false;
+  for id in 1..=6u64 {
+    let k = AccountKey { provider_id: ProviderId::muse(), uuid: Uuid::new_v4().to_string() };
+    let account: AccountRecord = serde_json::from_value(serde_json::json!({
+      "providerId":"muse", "alias":"sample", "uuid":k.uuid, "createdAtMs":id
+    })).unwrap();
+    state.store.accounts.push(account);
+    if id == 6 { break; }
+    state.store.settings.muse_warm.pinned.push(k.uuid.clone());
+    state.warm_pool.insert(k.clone(), WarmDesktopEntry {
+      web_task: None, pending_downloads: Default::default(), account_key: k, view_instance_id: id,
+      webview_label: format!("pin-{id}"), popup_label: None, popup_lease: None, paint_ready: true,
+      readiness: tokio::sync::watch::channel(Ok(true)).0, staged_painted: true, navigation_reached: true,
+      load_gen: Arc::new(AtomicU64::new(1)), last_url: None, captured_identity_hint: None,
+      watcher_running: false, probe_notify: Arc::new(tokio::sync::Notify::new()), last_used_ms: 1,
+      proxy_timeout_deadline_ms: 0, alive_flag: Arc::new(AtomicBool::new(true)), suspended: Arc::new(AtomicBool::new(false)),
+    });
+  }
+  state.persist_metadata().unwrap();
+  let initial = state.store.accounts[5].clone();
+  let key = AccountKey { provider_id: initial.provider_id.clone(), uuid: initial.uuid.clone() };
+  let reason = SessionManager::admission_plan(&state, &key, OpenKind::Switch(1)).unwrap_err();
+  let notice = added_page_notice(reason, false);
+  assert!(notice.starts_with("账号已添加，") && notice.contains("驻留上限") && !notice.contains("Cookie"));
+  assert!(added_page_notice(reason, true).contains("登录状态待检测"));
+  assert_eq!(state.store.accounts.len(), 6);
+  assert_eq!(state.warm_pool.len(), 5);
+  state.store.settings.max_warm_desktop_views = 6;
+  assert!(SessionManager::admission_plan(&state, &key, OpenKind::Switch(1)).unwrap().is_empty());
+  state.store.accounts[5].alias = "edited".into();
+  assert!(!mgr.rollback_unused_add(&mut state, &key, &initial, true));
+  state.store.accounts[5] = initial.clone();
+  assert!(mgr.rollback_unused_add(&mut state, &key, &initial, true));
+  assert_eq!(state.store.accounts.len(), 5);
+  assert_eq!(state.warm_pool.len(), 5);
+  assert!(state.store.pending_cleanup.contains(&key));
+  drop(state);
+  drop(mgr);
+  let _ = std::fs::remove_dir_all(dir);
+}
+
+fn added_page_notice(reason: &str, imported: bool) -> String {
+  let next = match reason {
+    "预热池已满，暂无可释放的空闲页" => "请提高网页驻留上限，或解除固定并释放一个空闲网页",
+    "同代理页面仍在使用" => "请换用空闲节点，或在原网页任务结束后释放该页",
+    "当前账号正在授权，请完成授权或关闭弹窗" => "请完成当前授权",
+    _ => "请检查账号网络及网页设置",
+  };
+  let cookie = if imported { "Cookie 已写入，登录状态待检测。" } else { "" };
+  format!("账号已添加，{reason}，未打开新网页。{cookie}{next}，再从账号列表打开，无需重复添加。")
+}
+
 impl SessionManager {
+  #[cfg(desktop)]
+  fn rollback_unused_add(&self, state: &mut InnerState, key: &AccountKey, initial: &AccountRecord, cleanup: bool) -> bool {
+    if initial.provider_id != key.provider_id || initial.uuid != key.uuid
+      || state.active_slot.as_ref().is_some_and(|s| s.account_key == *key)
+      || state.warm_pool.contains_key(key) || state.store.pending_cleanup.contains(key)
+      || self.ensure_muse_removal_idle(state, &HashSet::from([key.clone()])).is_err()
+      || state.desktop_extra_webviews.iter().any(|(k, ..)| k == key)
+      || state.store.group_chats.iter().any(|g| g.members.iter().any(|m| base_account_key(m) == *key))
+      || state.store.cue_direct_chats.iter().any(|c| c.account_uuid == key.uuid)
+    {
+      return false;
+    }
+    let Some(pos) = state.store.accounts.iter().position(|a| a == initial) else { return false; };
+    let record = state.store.accounts.remove(pos);
+    if cleanup { state.store.pending_cleanup.push(key.clone()); }
+    if state.persist_metadata().is_err() {
+      if cleanup { state.store.pending_cleanup.pop(); }
+      state.store.accounts.insert(pos, record);
+      return false;
+    }
+    state.cookie_identity_hints.remove(key);
+    crate::proxy_bridge::invalidate_account_route(&key.uuid);
+    self.mark_store_dirty();
+    true
+  }
+
+  #[cfg(desktop)]
+  async fn failed_add_status(&self, app: &AppHandle, key: &AccountKey,
+    initial: &AccountRecord, cleanup: bool, resync: bool,
+  ) -> String {
+    let removed = {
+      let mut state = self.inner.lock().await;
+      self.rollback_unused_add(&mut state, key, initial, cleanup)
+    };
+    let mut status = if removed { "本次新增已撤销。" } else {
+      "账号记录可能已保留，请检查账号列表，不要重复添加。"
+    }.to_string();
+    if removed && cleanup && self.cleanup_one(app, key).await.is_err() {
+      status.push_str("临时登录资料待清理。");
+    }
+    if removed && resync && self.sync_singbox_runtime(app).await.is_err() {
+      status.push_str("原代理内核恢复失败，请检查代理池。");
+    }
+    self.emit_snapshot(app, &self.get_snapshot().await);
+    status
+  }
+
   #[cfg(desktop)]
   pub(super) fn check_pool_review(
     accounts: &[AccountRecord], pool_id: &str, targets: &HashSet<(ProviderId, String)>,
@@ -238,6 +345,60 @@ impl SessionManager {
       .await
   }
 
+  // Adding an account and displaying its first page are separate outcomes.
+  // The former has already committed by the time this method is called.
+  async fn open_added_account(
+    self: &Arc<Self>, app: &AppHandle, key: &AccountKey, imported: bool, initial_seq: u64,
+  ) -> Result<ManagerSnapshot, String> {
+    #[cfg(desktop)]
+    let blocked = {
+      self.refresh_muse_web_tasks(app).await;
+      let state = self.inner.lock().await;
+      if self.current_seq.load(Ordering::SeqCst) != initial_seq {
+        Some("当前选择已变化")
+      } else {
+        // A full pool cannot be repaired by the user behind the saving dialog.
+        // Inspect without reserving or evicting anything. The actual switch
+        // rechecks all of these conditions atomically under its own lock.
+        Self::admission_plan(&state, key, OpenKind::Switch(initial_seq)).err()
+      }
+    };
+    #[cfg(not(desktop))]
+    let blocked: Option<&str> = { let _ = initial_seq; None };
+    let reason = if let Some(reason) = blocked {
+      reason
+    } else {
+      match self.switch_account_internal(app, key.clone(), false).await {
+        Ok(snap) if !imported => return Ok(snap),
+        Ok(_) => {
+          let snap = {
+            let mut state = self.inner.lock().await;
+            if state.active_slot.as_ref().is_some_and(|s| s.account_key == *key) {
+              state.notice = Some("已通过 Cookie 添加一个账号，登录状态以实际检测为准。".into());
+            }
+            Self::snapshot_from_locked(&state)
+          };
+          self.emit_snapshot(app, &snap);
+          return Ok(snap);
+        }
+        #[cfg(not(desktop))]
+        Err(err) => return Err(err),
+        #[cfg(desktop)]
+        Err(_) => "网页打开失败或切换已取消",
+      }
+    };
+    let snap = {
+      let mut state = self.inner.lock().await;
+      if !state.store.accounts.iter().any(|a| a.provider_id == key.provider_id && a.uuid == key.uuid) {
+        return Err("新增的账号已被移除，请刷新账号列表。".into());
+      }
+      state.notice = Some(added_page_notice(reason, imported));
+      Self::snapshot_from_locked(&state)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   #[allow(clippy::too_many_arguments)]
   async fn add_account_core(
     self: &Arc<Self>,
@@ -344,7 +505,8 @@ impl SessionManager {
       }
     };
 
-    let (created_key, profile_dir) = {
+    let initial_seq = self.current_seq.load(Ordering::SeqCst);
+    let (created_key, profile_dir, initial_record) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err("请先处理 UUID 归属冲突后再新增账号".to_string());
@@ -413,7 +575,7 @@ impl SessionManager {
         video_completed_timestamps_ms: Vec::new(),
         video_observed_daily_cap: None,
       };
-      locked.store.accounts.push(new_record);
+      locked.store.accounts.push(new_record.clone());
       if let Err(err) = locked.persist_metadata() {
         locked.store.accounts.pop();
         return Err(err);
@@ -421,12 +583,33 @@ impl SessionManager {
       self.mark_store_dirty();
       locked.selected_provider_id = provider_id.clone();
       let dir = locked.app_data_dir.join("profiles").join(&uuid);
-      (AccountKey { provider_id, uuid }, dir)
+      (AccountKey { provider_id, uuid }, dir, new_record)
     };
 
     let needs_singbox_sync = effective_via_relay || clean_pool_id.is_some();
     if needs_singbox_sync {
-      let _ = self.sync_singbox_runtime(app).await;
+      let synced = self.sync_singbox_runtime(app).await;
+      #[cfg(desktop)]
+      {
+        // A successful sidecar restart may still leave a pinned node unavailable.
+        let problem = match synced {
+          Err(_) => Some("代理内核未能应用所选线路"),
+          Ok(()) => {
+            let state = self.inner.lock().await;
+            if !state.store.accounts.iter().any(|a| a == &initial_record)
+              || !matches!(Self::resolve_account_effective_proxy(&state.store, &initial_record), Ok(Some(_))) {
+              Some("所选代理节点不可用或账号配置已变化")
+            } else { None }
+          }
+        };
+        if let Some(reason) = problem {
+          let status = self.failed_add_status(app, &created_key, &initial_record, false, true).await;
+          let cookies = if parsed_cookie_specs.is_some() { "Cookie 尚未导入。" } else { "" };
+          return Err(format!("{reason}。{status}{cookies}"));
+        }
+      }
+      #[cfg(not(desktop))]
+      { let _ = (synced, &initial_record); }
     }
 
     if let (Some(specs), Some(url)) = (parsed_cookie_specs.as_ref(), url_opt.as_ref()) {
@@ -438,6 +621,12 @@ impl SessionManager {
       }.await;
       let win_cold_summary = match write_res {
         Ok(summary) => summary,
+        #[cfg(desktop)]
+        Err(err) => {
+          let status = self.failed_add_status(app, &created_key, &initial_record, true, needs_singbox_sync).await;
+          return Err(format!("Cookie 导入未完成。{status}{err}"));
+        }
+        #[cfg(not(desktop))]
         Err(err) => {
           let mut locked = self.inner.lock().await;
           locked.cookie_identity_hints.remove(&created_key);
@@ -498,13 +687,7 @@ impl SessionManager {
 
       if switch_and_sync {
         self.schedule_auth_cloud_push(app);
-        let _ = self.switch_account_internal(app, created_key.clone(), false).await?;
-        let snap = {
-          let mut locked = self.inner.lock().await;
-          locked.notice = Some("已通过 Cookie 添加一个账号".to_string());
-          Self::snapshot_from_locked(&locked)
-        };
-        self.emit_snapshot(app, &snap);
+        let snap = self.open_added_account(app, &created_key, true, initial_seq).await?;
         return Ok((Some(snap), created_key, resolved_alias, needs_singbox_sync));
       }
 
@@ -522,7 +705,7 @@ impl SessionManager {
         .unwrap_or_else(|| "待登录账号".to_string())
     };
     if switch_and_sync {
-      let snap = self.switch_account_internal(app, created_key.clone(), false).await?;
+      let snap = self.open_added_account(app, &created_key, false, initial_seq).await?;
       Ok((Some(snap), created_key, resolved_alias, needs_singbox_sync))
     } else {
       Ok((None, created_key, resolved_alias, needs_singbox_sync))

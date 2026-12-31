@@ -42,7 +42,7 @@ export class PoolChecks {
 }
 
 // Compare only the account's own routing inputs. Never persist or show these values.
-function routeOf(state: ManagerSnapshot, a: AccountRecord) {
+export function routeOf(state: ManagerSnapshot, a: AccountRecord) {
   const relay = a.proxyViaRelay ? state.settings.relayProxy : undefined;
   const pool = (id?: string | null) => id ? state.proxyPools?.find(p => p.id === id) : undefined;
   return JSON.stringify([a.proxyUrl, a.proxyPoolId, a.proxyPoolNodeId, a.proxyViaRelay,

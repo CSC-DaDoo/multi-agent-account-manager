@@ -63,9 +63,9 @@ if (typeof window !== "undefined") {
 }
 import "./styles.css";
 import type { MuseWarmSettings, MusePrivacySettings } from "./types";
-import { MuseRouteChecks, PoolChecks, accountConnection, exitProbeNotice } from "./museRoute";
+import { MuseRouteChecks, PoolChecks, accountConnection, exitProbeNotice, routeOf } from "./museRoute";
 import { SiteReports, siteGroups, trackingTitle, type PermissionChange, type SiteReport } from "./museSite";
-import { networkEdited, reviewRouteTasks } from "./museNetworkChange";
+import { guardDraft, networkEdited, reviewRouteTasks } from "./museNetworkChange";
 import { warmDraft, codexMcpToml, warmRows, warmSummary, cleanupRows, museRemovalScope } from "./museDesktop";
 import { getAgentPluginsBridge } from "./extensions/plugin_bridge";
 const pluginsBridge = getAgentPluginsBridge();
@@ -11978,11 +11978,43 @@ async function setModal(
 
 let navSwitchGen = 0;
 
+// Tauri replaces window.confirm with an asynchronous plugin call on desktop.
+// Only a positive answer may permit an action, including in a regular browser.
+async function confirmManagerAction(message: string): Promise<boolean> {
+  try {
+    return (await window.confirm(message)) === true;
+  } catch {
+    showInlineNotice(t("无法打开确认窗口，本次操作已取消。"));
+    return false;
+  }
+}
+
+function guardPoolEditor(d: Extract<ModalMode, { kind: "proxy-pool" }>) {
+  return guardDraft(() => modal === d && !!snapshot, () => [
+    d.poolId, d.nameDraft, d.proxiesDraft, d.timezoneDraft, d.bypassTunDraft, d.dynamicRotatingDraft,
+    d.selectedAccounts, d.accountNodeDraft, d.subUrlDraft, d.subFilterDraft, d.subNodes,
+    d.relayEnableIpv6Draft, snapshot?.settings.relayProxy,
+    snapshot?.proxyPools?.find(p => p.id === d.poolId),
+    snapshot?.accounts.map(a => [a.providerId, a.uuid, a.proxyPoolId, a.proxyPoolNodeId,
+      a.proxyUrl, a.proxyViaRelay, a.proxyRelayUrl, a.proxySkipSystemProxy, a.proxySessionNonce])
+  ]);
+}
+
+function guardAccountEditor(d: Extract<ModalMode, { kind: "add" | "rename" }>) {
+  return guardDraft(() => modal === d && !!snapshot, () => [
+    d.proxyDraft, d.proxyPoolIdDraft, d.proxyPoolNodeIdDraft, d.proxyRelayModeDraft,
+    d.proxyRelayUrlDraft, d.timezoneDraft, snapshot?.settings.relayProxy,
+    snapshot?.proxyPools?.find(p => p.id === d.proxyPoolIdDraft),
+    d.kind === "rename" && snapshot?.accounts.filter(a =>
+      a.uuid === d.account.uuid && a.providerId === d.account.providerId).map(a => routeOf(snapshot!, a))
+  ]);
+}
+
 async function confirmAccountNetworkChange(account: AccountRecord, current: () => boolean) {
   if (account.providerId !== "muse" || !snapshot || isMobilePlatform(snapshot.platform)) return true;
   return reviewRouteTasks(account.alias, action => invoke("inspect_muse_route", {
     uuid: account.uuid, ...action
-  }), message => window.confirm(message),
+  }), confirmManagerAction,
   () => new Promise<void>(resolve => window.setTimeout(resolve, 3000)), current);
 }
 
@@ -24840,7 +24872,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
       return;
     }
-    if (!window.confirm(`将移除 ${accountKeys.length} 个账号。\n${museRemovalScope}\n移除操作无法撤销，是否继续？`)) return;
+    const stillSelected = guardDraft(() => chatMultiSelectMode && chatMultiSelectConfirmDelete &&
+      !chatMultiSelectDeleting, () => Array.from(chatSelectedAccountKeys));
+    if (!await confirmManagerAction(`将移除 ${accountKeys.length} 个账号。\n${museRemovalScope}\n移除操作无法撤销，是否继续？`) || !stillSelected()) return;
     chatMultiSelectDeleting = true;
     rerenderPreservingScroll();
     try {
@@ -30372,6 +30406,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         return;
       }
+      const current = guardPoolEditor(cur);
       cur.subFetching = true;
       cur.subError = undefined;
       cur.error = undefined;
@@ -30399,10 +30434,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           enabled: (previousEnabled.get(n.id) ?? true) &&
             (!terms.length || terms.some((t) => n.name.toLowerCase().includes(t))),
         }));
-        if (modal === cur) {
-          const next = poolReview(state.accounts, {...cur, subNodes: mapped}, state.settings.relayProxy);
-          if (next.changes.length && !window.confirm(reviewText(next.changes,
+        if (current() && snapshot) {
+          const next = poolReview(snapshot.accounts, {...cur, subNodes: mapped}, snapshot.settings.relayProxy);
+          if (next.changes.length && !await confirmManagerAction(reviewText(next.changes,
             "将用本次订阅更新草稿。保存后才会生效，取消会保留当前草稿。继续吗？"))) return;
+          if (!current()) return;
           cur.subNodes = mapped;
           cur.subTestMap = undefined;
         }
@@ -30476,8 +30512,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ev.stopPropagation();
         const nodeId = btn.dataset.checkPoolNodePurity;
         const poolId = btn.dataset.purityPoolId;
-        if (!nodeId || !poolId) return;
-        if (poolNodePurityMap.get(poolId,nodeId)?.loading || !window.confirm(exitProbeNotice("已保存的代理池节点"))) return;
+        if (!nodeId || !poolId || modal.kind !== "proxy-pool" || modal.saving) return;
+        const editor = modal;
+        const current = guardDraft(() => modal === editor && !editor.saving,
+          () => snapshot?.proxyPools?.find(p => p.id === poolId));
+        if (poolNodePurityMap.get(poolId,nodeId)?.loading ||
+            !await confirmManagerAction(exitProbeNotice("已保存的代理池节点")) || !current()) return;
         const finish = snapshot && poolNodePurityMap.begin(snapshot, poolId, nodeId);
         if (!finish) return;
         render();
@@ -30804,30 +30844,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     document.querySelector("#pool-delete-btn")?.addEventListener("click", async () => {
-      if (modal.kind !== "proxy-pool" || !modal.poolId || modal.saving) return;
-      modal.saving = true;
-      render();
-      const removing = modal.poolId;
-      const relay = snapshot?.settings.relayProxy;
-      const bound = snapshot?.accounts.filter(a => a.proxyPoolId === removing ||
-        (a.proxyViaRelay && relay?.enabled && relay.poolId === removing)) ?? [];
+      const editor = modal;
+      if (editor.kind !== "proxy-pool" || !editor.poolId || editor.saving ||
+          editor.subFetching || editor.testing || !snapshot) return;
+      const removing = editor.poolId;
+      const relay = snapshot.settings.relayProxy;
+      const bound = snapshot.accounts.filter(a => a.proxyPoolId === removing ||
+        (a.proxyViaRelay && relay?.enabled && relay.poolId === removing));
       if (bound.length) {
-        modal.error = t("请先调整以下账号的代理绑定，再删除代理池") + "　" + bound.map(poolAccountLabel).join("、");
-        modal.saving = false;
+        editor.error = t("请先调整以下账号的代理绑定，再删除代理池") + "　" + bound.map(poolAccountLabel).join("、");
         render();
         return;
       }
-      if (!window.confirm("当前没有账号绑定此池。确认移除此代理池和全部节点吗？")) {
-        modal.saving = false;
-        render();
-        return;
-      }
-      const ok = await callCommand("delete_proxy_pool", { poolId: removing });
-      if (ok) {
-        await setModal({ kind: "none" });
-      } else if (modal.kind === "proxy-pool") {
-        modal.saving = false;
-        render();
+      const current = guardPoolEditor(editor);
+      editor.saving = true;
+      render();
+      try {
+        if (!await confirmManagerAction("当前没有账号绑定此池。确认移除此代理池和全部节点吗？") || !current()) return;
+        const ok = await callCommand("delete_proxy_pool", { poolId: removing });
+        if (ok && modal === editor) await setModal({ kind: "none" });
+      } finally {
+        editor.saving = false;
+        if (modal === editor) render();
       }
     });
   }
@@ -32035,7 +32073,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const target = snapshot?.accounts.find(a => a.uuid === uuid && a.providerId === pid);
       if (!target) return;
       const connection = accountConnection(target);
-      if (!window.confirm(exitProbeNotice(connection))) return;
+      const current = guardDraft(() => !!snapshot, () => {
+        const account = snapshot?.accounts.find(a => a.uuid === uuid && a.providerId === pid);
+        return account && routeOf(snapshot!, account);
+      });
+      if (!await confirmManagerAction(exitProbeNotice(connection)) || !current()) return;
       const finish = snapshot && accountIpPurityMap.begin(snapshot, purityKey);
       if (!finish) return;
       rerenderPreservingScroll();
@@ -32645,7 +32687,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     currentModal.error = undefined;
     render();
     try {
-      if (!await confirmAccountNetworkChange(currentModal.account, () => modal === currentModal)) return;
+      if (!await confirmAccountNetworkChange(currentModal.account, guardAccountEditor(currentModal))) return;
       const nextState = await invoke<ManagerSnapshot>("rotate_account_proxy_session", {
         providerId: currentModal.account.providerId,
         uuid: currentModal.account.uuid,
@@ -32678,7 +32720,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const currentModal = modal;
     if (currentModal.kind !== "add" && currentModal.kind !== "rename") return;
     if (currentModal.saving || currentModal.proxyTesting) return;
-    if (!window.confirm(exitProbeNotice("编辑中的网络配置"))) return;
+    const current = guardAccountEditor(currentModal);
+    if (!await confirmManagerAction(exitProbeNotice("编辑中的网络配置")) || !current() ||
+        currentModal.saving || currentModal.proxyTesting || currentModal.proxyRotating) return;
     const probeAt = currentModal.probeAt = Date.now();
     const pid =
       currentModal.kind === "add" ? currentModal.providerId : currentModal.account.providerId;
@@ -33509,7 +33553,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const current = modal;
       const action = btn.dataset.museAction;
       const force = action?.startsWith("force-release:");
-      if (force && !window.confirm("该网页可能仍在上传或生成。强制关闭可能中断本机操作，远端任务可能继续且仍会计费。请先核对原任务，程序不会自动重发。确定释放该网页吗？")) return;
+      if (force && !await confirmManagerAction("该网页可能仍在上传或生成。强制关闭可能中断本机操作，远端任务可能继续且仍会计费。请先核对原任务，程序不会自动重发。确定释放该网页吗？")) return;
+      if (modal !== current || current.saving || btn.disabled) return;
       btn.disabled = true;
       try {
         await invoke("prewarm_account", { providerId: "muse", uuid: btn.dataset.museUuid, action });
@@ -35800,7 +35845,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyUrl, proxyPoolId, proxyPoolNodeId, proxyViaRelay, proxyRelayUrl, proxySkipSystemProxy, timezone,
         })) {
           try {
-            if (!await confirmAccountNetworkChange(currentModal.account, () => modal === currentModal)) return;
+            if (!await confirmAccountNetworkChange(currentModal.account, guardAccountEditor(currentModal))) return;
           } catch (err) {
             currentModal.error = String(err);
             return;
@@ -36303,34 +36348,40 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       await callCommand("delete_group_chat", { groupId: currentModal.group.id });
     } else if (currentModal.kind === "proxy-pool") {
       if (currentModal.saving || currentModal.subFetching || currentModal.testing) return;
-      const review = poolReview(state.accounts, currentModal, state.settings.relayProxy);
-      if (review.changes.length && !window.confirm(reviewText(review.changes,
-        "请确认以上网络变更。原固定节点失效的账号会暂停，恢复节点后可以继续使用。继续保存吗？"))) return;
+      if (!snapshot) return;
+      const current = guardPoolEditor(currentModal);
+      const review = poolReview(snapshot.accounts, currentModal, snapshot.settings.relayProxy);
       const lines = currentModal.proxiesDraft
         .split(/\r?\n/)
         .map((s) => s.trim())
         .filter(Boolean);
+      const payload = structuredClone({
+        id: currentModal.poolId,
+        name: currentModal.nameDraft.trim(),
+        rawProxies: lines,
+        timezone: currentModal.timezoneDraft.trim() || null,
+        accountKeys: currentModal.selectedAccounts,
+        subscriptionUrl: currentModal.subUrlDraft.trim() || null,
+        nodeFilter: currentModal.subFilterDraft.trim() || null,
+        subscriptionNodes:
+          currentModal.subNodes.length > 0 ? currentModal.subNodes : null,
+        bypassTun: currentModal.bypassTunDraft,
+        dynamicRotating: currentModal.dynamicRotatingDraft,
+        enableIpv6: currentModal.relayEnableIpv6Draft,
+        accountNodeAssignments: review.assignments,
+      });
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
       let saved = false;
       try {
-        const accountNodeAssignments = review.assignments;
-        saved = await callCommand("save_proxy_pool", {
-          id: currentModal.poolId,
-          name: currentModal.nameDraft.trim(),
-          rawProxies: lines,
-          timezone: currentModal.timezoneDraft.trim() || null,
-          accountKeys: currentModal.selectedAccounts,
-          subscriptionUrl: currentModal.subUrlDraft.trim() || null,
-          nodeFilter: currentModal.subFilterDraft.trim() || null,
-          subscriptionNodes:
-            currentModal.subNodes.length > 0 ? currentModal.subNodes : null,
-          bypassTun: currentModal.bypassTunDraft,
-          dynamicRotating: currentModal.dynamicRotatingDraft,
-          enableIpv6: currentModal.relayEnableIpv6Draft,
-          accountNodeAssignments,
-        });
+        if (review.changes.length && !await confirmManagerAction(reviewText(review.changes,
+          "请确认以上网络变更。原固定节点失效的账号会暂停，恢复节点后可以继续使用。继续保存吗？"))) return;
+        if (!current()) {
+          currentModal.error = t("代理池或账号配置已变化，请重新核对后保存。");
+          return;
+        }
+        saved = await callCommand("save_proxy_pool", payload);
       } finally {
         currentModal.saving = false;
         if (modal === currentModal && !saved) {

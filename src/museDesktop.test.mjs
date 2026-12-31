@@ -78,6 +78,27 @@ test("web task probe protects uploads, pending replies, generation and unknown s
   assert.equal(JSON.parse(runInNewContext(code, {window:{}})).task, "unknown");
 });
 
+test("finished progress does not block switching but ambiguous and busy indicators stay protected", () => {
+  const code = readFileSync(new URL("../src-tauri/src/session_manager/muse_web_task.js", import.meta.url), "utf8");
+  const probe = (...indicators) => JSON.parse(runInNewContext(code, {
+    window: {}, document: { readyState: "complete", querySelectorAll: () => indicators }
+  })).task;
+  const bar = (attrs, position, textContent = "") => ({
+    dataset: {}, position, textContent, getClientRects: () => [1],
+    matches: sel => sel === (position === undefined ? '[role="progressbar"]' : "progress"),
+    getAttribute: name => attrs[name] ?? null
+  });
+  assert.equal(probe(bar({}, 1)), "idle");
+  for (const pos of [-1, 0, 0.99]) assert.equal(probe(bar({}, pos)), "unknown");
+  assert.equal(probe(bar({"aria-valuenow":"100"})), "idle");
+  assert.equal(probe(bar({"aria-valuenow":"1.0", "aria-valuemax":"1"})), "idle");
+  for (const attrs of [{}, {"aria-valuenow":"100","aria-valuemax":"200"},
+    {"aria-valuenow":"100","aria-busy":"true"}, {"aria-valuenow":"0","aria-valuemax":"0"}])
+    assert.equal(probe(bar(attrs)), "unknown");
+  assert.equal(probe(bar({}, 0.5), bar({}, 1, "正在生成")), "generate");
+  assert.equal(probe(bar({}, 1, "正在上传")), "upload");
+});
+
 test("cleanup results separate removed accounts from retained session resets and unaffected providers", () => {
   const a = {providerId:"muse", uuid:"a"}, b = {...a, uuid:"b"}, other = {...a, providerId:"other"};
   assert.deepEqual(cleanupRows({
